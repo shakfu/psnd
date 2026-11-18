@@ -1,10 +1,12 @@
 name: Build All Variants
 
 on:
-  schedule:
-    # Nightly at 04:00 UTC: covers the variant/platform combinations that the
-    # per-push workflows do not build.
-    - cron: '0 4 * * *'
+  # Covers the variant/platform combinations that `ci` does not build.
+  # Tag patterns match `release.yml`.
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+*'
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
   workflow_dispatch:
 
 jobs:

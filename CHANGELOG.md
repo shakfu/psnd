@@ -28,6 +28,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ### Changed
 
+- **Variant matrix runs on release tags, not nightly**: `build-matrix.yml` now runs on the same tags as `release.yml`, or by hand. The 04:00 UTC schedule rebuilt the full matrix on days with no commits.
+
 - **Editor search is event-driven, ported from loki**: search state lives on the view, and `modal_process_event()` sends keys to it while active. Search used to run its own loop reading a terminal fd, so `Ctrl-F` did nothing in the web host or any other session client, including through the `find` keybinding. The prompt now also reaches the session view model. Background Lua can edit rows mid-search, so the match highlight is restored from a copy, clipped to the row's current length. `search.c` and `search.h` are again identical to loki's (`make check-sync` in loki).
 
 - **`/`, `n` and `N` in NORMAL mode**: `/` opens the same incremental search as `Ctrl-F`. `n` / `N` jump to the next / previous match of the last query accepted with Enter, wrapping at the file ends; the status line shows `/query` or `?query`, with `(wrapped)` when it wrapped. The last query is shared by all buffers.

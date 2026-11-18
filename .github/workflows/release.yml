@@ -39,7 +39,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-14, ubuntu-latest, windows-latest]
-        # Same seven variants as the "Build All Variants" matrix workflow.
+        # The "Build All Variants" variants, except `tsf-native`.
         variant:
           - tsf
           - tsf-csound
