@@ -87,7 +87,7 @@ endif()
 
 if(BUILD_OSC)
     target_compile_definitions(shared PUBLIC PSND_OSC)
-    target_include_directories(shared PRIVATE
+    target_include_directories(shared PUBLIC
         ${PSND_ROOT_DIR}/source/thirdparty/liblo
         ${CMAKE_BINARY_DIR}/source/thirdparty/liblo
     )

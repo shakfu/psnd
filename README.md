@@ -60,7 +60,16 @@ All are practical for daily live-coding, REPL sketches, and headless playback. T
 
 psnd is in active development. All five languages register through the same uniform integration layer (`lang_dispatch.h` plus the `LokiLangOps` editor bridge), demonstrating the polyglot architecture and letting new DSLs be added without modifying core dispatch logic. They differ in maturity: Alda and Joy are mature, fully bespoke implementations; Bog is a bespoke implementation in beta; TR7 Scheme and MHS are adapters over their upstream interpreters. Additional mini MIDI languages from [midi-langs](https://github.com/shakfu/midi-langs) can reuse the same editor, REPL, and audio stack. Expect iteration and occasional breaking changes as polyglot support expands.
 
+## Installing a release
+
+Download an archive from the [releases page](https://github.com/shakfu/psnd/releases) and extract it. `psnd-<version>-<target>` has all release features; the others are subsets.
+
+- **macOS** (arm64): the binary is not notarized, so macOS blocks it after a browser download. Run `xattr -d com.apple.quarantine psnd` in the extracted folder to allow it.
+- **Linux** (x86_64): needs glibc 2.35 or newer, such as Ubuntu 22.04.
+
 ## Prerequisites
+
+These are for building from source.
 
 **macOS:**
 

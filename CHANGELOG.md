@@ -20,6 +20,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **`-DBUILD_OSC=ON` builds with tests enabled**: `osc.h` includes `lo/lo.h`, but the `shared` target kept that include path private, so `test_osc` did not compile.
+
 ## [0.5.0]
 
 ### Security
