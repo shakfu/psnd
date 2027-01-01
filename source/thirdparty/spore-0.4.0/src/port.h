@@ -8,6 +8,7 @@
 
 #define _CRT_SECURE_NO_WARNINGS  /* strcpy */
 #define _CRT_NONSTDC_NO_WARNINGS /* strdup */
+#define _CRT_RAND_S              /* rand_s */
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -19,6 +20,8 @@
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 /* ---- sockets ---------------------------------------------------------- */
@@ -185,6 +188,26 @@ static inline int64_t spore__now_ms(void) { return (int64_t)GetTickCount64(); }
 
 static inline void spore__gmtime(time_t t, struct tm *out) {
     gmtime_s(out, &t);
+}
+
+/* ---- random bytes ----------------------------------------------------- */
+
+/* rand_s() is the system generator, from the C runtime: unlike
+ * BCryptGenRandom() it adds no library to link. */
+static inline int spore__random(void *buf, size_t len) {
+    unsigned char *p = buf;
+    while (len) {
+        unsigned int v;
+        size_t n = len < sizeof v ? len : sizeof v;
+        if (rand_s(&v)) {
+            errno = EIO;
+            return -1;
+        }
+        memcpy(p, &v, n);
+        p += n;
+        len -= n;
+    }
+    return 0;
 }
 
 #else /* POSIX; each function is documented here */
@@ -367,6 +390,29 @@ static inline int64_t spore__now_ms(void) {
 
 static inline void spore__gmtime(time_t t, struct tm *out) {
     gmtime_r(&t, out);
+}
+
+/* ---- random bytes ----------------------------------------------------- */
+
+/* Fill `buf` from the system's secure generator, or return -1. */
+static inline int spore__random(void *buf, size_t len) {
+    unsigned char *p = buf;
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    while (len) {
+        ssize_t n = read(fd, p, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            int e = n ? errno : EIO;
+            close(fd);
+            errno = e;
+            return -1;
+        }
+        p += n;
+        len -= (size_t)n;
+    }
+    close(fd);
+    return 0;
 }
 
 #endif /* _WIN32 */

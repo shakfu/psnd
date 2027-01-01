@@ -1,4 +1,4 @@
-# psnd's build of spore 0.3.0 (MIT), https://github.com/shakfu/spore
+# psnd's build of spore 0.4.0 (MIT), https://github.com/shakfu/spore
 #
 # The sources are unmodified. Only the core and the WebSocket module are
 # vendored; static.c, which psnd does not use, is not available on Windows.

@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define SPORE_VERSION "0.3.0"
+#define SPORE_VERSION "0.4.0"
 #define SPORE_MAX_HEADERS 32
 
 typedef struct spore_server spore_server;
@@ -68,7 +68,8 @@ typedef struct {
     const char *reason;
 } spore_access;
 
-/* Zero fields take the default shown. */
+/* Zero fields take the default shown. spore_new() copies the strings and
+ * lists. */
 typedef struct {
     uint16_t port;              /* loopback TCP port; 0 picks a free one */
     int ipv6;                   /* bind ::1 instead of 127.0.0.1 */
@@ -101,6 +102,11 @@ uint16_t spore_port(const spore_server *srv);
  * req->tail. First match wins. Returns 0, or -1 on allocation failure. */
 int spore_route(spore_server *srv, const char *method, const char *pattern,
                 spore_handler fn, void *ud);
+/* As spore_route(), but served without the token; the other checks still
+ * apply. For pages and assets without secrets. A route registered earlier
+ * that matches the same request keeps its token check. */
+int spore_route_public(spore_server *srv, const char *method,
+                       const char *pattern, spore_handler fn, void *ud);
 
 /* Run one loop iteration, waiting at most timeout_ms (-1: no limit).
  * Returns 0, or -1 with errno set on a fatal poll error. */
@@ -158,6 +164,12 @@ int spore_closed(spore_resp *resp);
  * Not on Windows, nor is spore_mime(): see docs/dev/windows-static.md. */
 void spore_serve_dir(spore_req *req, spore_resp *resp, const char *root);
 const char *spore_mime(const char *path);
+
+/* ---- random bytes ------------------------------------------------------- */
+
+/* Fill `buf` with secure random bytes, for a token. Returns 0, or -1 with
+ * errno set if the system has no secure source; `buf` is then unusable. */
+int spore_random(void *buf, size_t len);
 
 /* Growable byte buffer. Allocation failure sets `err` and later appends
  * become no-ops, so callers check once at the end. */

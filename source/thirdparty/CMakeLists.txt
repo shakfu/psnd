@@ -344,5 +344,5 @@ set(BUILD_TESTING ${PSND_BUILD_TESTING} CACHE BOOL "Build tests" FORCE)
 # spore (HTTP/WebSocket server for --web)
 # ==============================================================================
 if(BUILD_WEB_HOST)
-    add_subdirectory(spore-0.3.0)
+    add_subdirectory(spore-0.4.0)
 endif()
