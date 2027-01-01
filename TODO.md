@@ -248,7 +248,7 @@
 
   - The WebSocket `load` command `fopen`s a caller-supplied `filename` verbatim - no traversal, absolute-path, or symlink check. Key events reach the same files through `:e` and `:w`, and can evaluate language code, so sandboxing `load` alone does not contain a client.
 
-  - Mitigated by default, not fixed: every request requires a random per-session token (`web_host_authorize`), and spore accepts only clients on this machine.
+  - Mitigated by default, not fixed: `/ws` requires a random per-session token (`web_host_authorize`), and spore accepts only clients on this machine.
 
   - Fix: resolve against a configured root, reject `..`, absolute paths, and symlinks escaping it. Do this before the multi-client work below.
 
@@ -272,7 +272,7 @@
 
     - Reachable only from this machine; other machines need an SSH tunnel
 
-    - Random per-session token required on every request
+    - Random per-session token required on `/ws`
 
     - Cross-origin requests rejected (`Origin` and `Host` checks)
 

@@ -30,7 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 - **The web host uses [spore](https://github.com/shakfu/spore) instead of mongoose**: mongoose is GPL-2.0-only or commercial, which conflicts with psnd's GPL-3.0. spore is MIT. Requests with a foreign `Host` or `Origin` header are now refused, which also stops DNS rebinding.
 
-- **The web host requires the token on every request**: opening `http://localhost:8080` without `?token=` now returns 403 instead of a page that cannot connect. xterm.js is part of the page, because a browser cannot add the token to a separate script request.
+- **The startup URL of `--web` has `#token=` instead of `?token=`**: a browser does not send the part after `#`, so the token is not in the page request. Only `/ws` requires it, still as `?token=`. Opened without it, the page says so instead of retrying. xterm.js is now part of the page.
 
 - **The default release archive has all release features**: `psnd-<version>-<target>` is now the FluidSynth + Csound + web build. The TinySoundFont build it used to hold is now `psnd-<version>-<target>-tsf`, and `-fluid-csound-web` is gone. `scripts/build_release.py` builds the full variant by default and resets cached options, so a reused build directory cannot change what is packaged.
 
@@ -58,7 +58,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ### Removed
 
-- **`--web-host`**: spore accepts only clients on the same machine. Use `ssh -L 8080:127.0.0.1:8080 HOST` from another one. The `X-Psnd-Token` header is gone too; pass `?token=`.
+- **`--web-host`**: spore accepts only clients on the same machine. Use `ssh -L 8080:127.0.0.1:8080 HOST` from another one. The `X-Psnd-Token` header is gone too; pass `?token=` to `/ws`.
 
 - **`--web-root`, `source/web/` and the `/api/*` routes**: `--web-root` existed to serve the CodeMirror UI in `source/web/`, the only caller of `/api/{run,repl,save,load}`. That UI never sent the session token, so its scripts and requests got 403. The embedded xterm.js UI never used them. Scripts that called `/api/*` with a token have no replacement.
 

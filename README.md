@@ -433,7 +433,7 @@ psnd --web song.alda                 # Open file in web editor
 psnd --web -sf gm.sf2 song.joy       # Web editor with soundfont
 ```
 
-Open the URL printed at startup, or pass `--web-open` to have psnd hand it to the default browser. It carries a random per-session token that every request requires, so `http://localhost:8080` without it is refused. The token may stay in the browser history; it is useless after psnd exits. The server accepts connections only from the machine it runs on.
+Open the URL printed at startup, or pass `--web-open` to have psnd hand it to the default browser. It carries a random per-session token that the connection to the editor requires, so `http://localhost:8080` without it loads the page but does not connect. The token may stay in the browser history; it is useless after psnd exits. The server accepts connections only from the machine it runs on.
 
 From another machine, use an SSH tunnel. The two port numbers must match:
 

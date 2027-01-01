@@ -14,9 +14,8 @@
 
 #include "host_web_xterm.h"
 
-/* The page, in parts to send in order. xterm.js is inline because a browser
- * cannot add the session token to a request for a separate file. Parts, not one
- * string: MSVC limits the length of a string literal. */
+/* The page, in parts to send in order. xterm.js is inline because the
+ * webview has no server to fetch it from. Parts, not one string: MSVC limits the length of a string literal. */
 static const char *const EMBEDDED_HTML_PARTS[] = {
 "<!DOCTYPE html>\n"
 "<html>\n"
@@ -136,7 +135,13 @@ XTERM_FIT_JS,
 "    if (ws && ws.readyState === WebSocket.OPEN) return;\n"
 "    setStatus('Connecting...', 'connecting');\n"
 "    var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';\n"
-"    var tok = new URLSearchParams(location.search).get('token') || '';\n"
+"    /* After '#', so the browser does not send it with the page request. */\n"
+"    var tok = new URLSearchParams(location.hash.slice(1)).get('token');\n"
+"    if (!tok) {\n"
+"      setStatus('No token', 'disconnected');\n"
+"      messageEl.textContent = 'Open the full URL that psnd printed, including #token=...';\n"
+"      return;\n"
+"    }\n"
 "    ws = new WebSocket(proto + '//' + location.host + '/ws?token=' +\n"
 "                       encodeURIComponent(tok));\n"
 "    ws.onopen = function() {\n"

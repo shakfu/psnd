@@ -10,8 +10,8 @@
  *   {"cmd": "load", "filename": "..."}
  *   {"cmd": "quit"}
  *
- * Every request needs the session token. The page includes xterm.js, so / and
- * /ws are the only routes.
+ * /ws needs the session token. The page at / does not: it is the same in every
+ * psnd binary and includes xterm.js.
  */
 
 #ifdef LOKI_WEB_HOST
@@ -56,8 +56,8 @@
 /* A browser sends the cookies of every server on localhost to this one. */
 #define WEB_HOST_MAX_HEADER (32 * 1024)
 
-/* Session token: 32 hex digits + NUL. Required on every request to stop other
- * local users and cross-site requests from driving the editor. */
+/* Session token: 32 hex digits + NUL. Required on /ws to stop other local users
+ * and cross-site requests from driving the editor. */
 #define WEB_HOST_TOKEN_LEN 33
 
 /* ======================= Web Host Data ===================================== */
@@ -270,11 +270,11 @@ static int web_host_secret_eq(const char *a, const char *b, size_t len) {
     return diff == 0;
 }
 
-/* Check the "token" query parameter: a browser cannot add a header to a page
- * load or a WebSocket handshake. Replies with 403 if it is wrong. */
+/* Check the "token" query parameter: a browser cannot add a header to a
+ * WebSocket handshake. Replies with 403 if it is wrong. */
 static int web_host_authorize(WebHostData *data, spore_req *req, spore_resp *resp) {
     static const char msg[] = "Forbidden. Open the full URL that psnd printed, "
-                              "including ?token=...\n";
+                              "including #token=...\n";
     char supplied[WEB_HOST_TOKEN_LEN];
     long n = spore_query_get(req, "token", supplied, sizeof(supplied));
 
@@ -341,7 +341,8 @@ static void web_host_route_ws(spore_req *req, spore_resp *resp, void *ud) {
 }
 
 static void web_host_route_page(spore_req *req, spore_resp *resp, void *ud) {
-    if (!web_host_authorize((WebHostData *)ud, req, resp)) return;
+    (void)req;
+    (void)ud;
 
     spore_buf page = {0};
     for (size_t i = 0; i < EMBEDDED_HTML_PART_COUNT; i++) {
@@ -350,17 +351,9 @@ static void web_host_route_page(spore_req *req, spore_resp *resp, void *ud) {
     if (page.err) {
         spore_reply(resp, 500, "text/plain", "Out of memory\n", 14);
     } else {
-        /* The URL carries the token: keep it out of caches and Referer. */
-        spore_set_header(resp, "Cache-Control", "no-store");
-        spore_set_header(resp, "Referrer-Policy", "no-referrer");
         spore_reply(resp, 200, "text/html", page.ptr, page.len);
     }
     spore_buf_free(&page);
-}
-
-static void web_host_route_other(spore_req *req, spore_resp *resp, void *ud) {
-    if (!web_host_authorize((WebHostData *)ud, req, resp)) return;
-    spore_reply(resp, 404, "text/plain", "Not found\n", 10);
 }
 
 /* ======================= EditorHost Interface ============================== */
@@ -464,8 +457,7 @@ EditorHost *editor_host_web_create(int port) {
         goto fail;
     }
     if (spore_route(data->server, "GET", "/ws", web_host_route_ws, data) != 0 ||
-        spore_route(data->server, "GET", "/", web_host_route_page, data) != 0 ||
-        spore_route(data->server, NULL, "*", web_host_route_other, data) != 0) {
+        spore_route(data->server, "GET", "/", web_host_route_page, data) != 0) {
         fprintf(stderr, "Error: out of memory\n");
         goto fail;
     }
@@ -549,7 +541,7 @@ int editor_host_web_run(int port, int open_browser,
     /* One URL for both the message and the browser: the token is only useful
      * to the client when it arrives with the address. */
     char url[160];
-    snprintf(url, sizeof(url), "http://127.0.0.1:%d/?token=%s",
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/#token=%s",
              data->port, data->token);
 
     fprintf(stderr, "Web editor running at %s\n", url);

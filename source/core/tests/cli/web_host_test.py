@@ -79,7 +79,7 @@ class WebHostTest(unittest.TestCase):
         seen = []
         for line in cls.proc.stderr:
             seen.append(line)
-            match = re.search(r"http://\S+/\?token=(\w+)", line)
+            match = re.search(r"http://\S+/#token=(\w+)", line)
             if match:
                 cls.token = match[1]
                 return
@@ -110,11 +110,10 @@ class WebHostTest(unittest.TestCase):
         return ["", "?token=", f"?token={wrong}", f"?token={self.token[:-1]}",
                 f"?token={self.token}A"]
 
-    def test_requests_without_the_token_are_refused(self):
-        for path in ("/", "/ws", "/xterm.js", "/unknown"):
-            for query in self.bad_queries():
-                with self.subTest(path=path, query=query):
-                    self.assertEqual(self.get(path + query)[0], 403)
+    def test_plain_request_to_the_websocket_path_needs_the_token(self):
+        for query in self.bad_queries():
+            with self.subTest(query=query):
+                self.assertEqual(self.get("/ws" + query)[0], 403)
 
     def test_websocket_without_the_token_is_refused(self):
         for query in self.bad_queries():
@@ -148,12 +147,11 @@ class WebHostTest(unittest.TestCase):
         self.assertNotEqual(second.returncode, 0)
         self.assertIn(f"port {self.port}", second.stderr)
 
-    def test_page_is_complete_and_not_cached(self):
-        status, headers, page = self.get(f"/?token={self.token}")
+    def test_page_is_complete_and_needs_no_token(self):
+        status, _, page = self.get("/")
         self.assertEqual(status, 200)
-        self.assertEqual(headers["Cache-Control"], "no-store")
-        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
-        # A separate file would be requested without the token.
+        self.assertNotIn(self.token, page)
+        # Everything is inline.
         self.assertNotRegex(page, r"<script[^>]+src=|<link[^>]+href=")
         # xterm.css, xterm.js and the addon must not close their own tag.
         self.assertEqual(page.count("</style"), 2)
@@ -161,10 +159,10 @@ class WebHostTest(unittest.TestCase):
         self.assertGreater(len(page), 250_000)
         self.assertTrue(page.rstrip().endswith("</html>"))
 
-    def test_unknown_path_with_the_token(self):
+    def test_unknown_path(self):
         for path in ("/unknown", "/api/run", "/xterm.js"):
             with self.subTest(path=path):
-                self.assertEqual(self.get(f"{path}?token={self.token}")[0], 404)
+                self.assertEqual(self.get(path)[0], 404)
 
     def test_typed_text_reaches_the_editor(self):
         ws = self.websocket(f"?token={self.token}",

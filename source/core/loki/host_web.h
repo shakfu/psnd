@@ -30,7 +30,8 @@ extern "C" {
  * - Broadcasts ViewModel snapshots to connected clients
  *
  * Access control: a random per-session token is generated at creation and
- * required on every request; WebSocket handshakes must also be same-origin.
+ * required on /ws. Every request must name this machine in Host and, if it has
+ * one, in Origin.
  *
  * @param port      Port to listen on (e.g., 8080)
  * @return Host instance, or NULL on error
