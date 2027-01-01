@@ -30,11 +30,11 @@
 
   Bounded per engine instance, so it does not grow during a session, but it does leak on every engine create/destroy cycle and shows up under ASan.
 
-- [ ] Add the two missing third-party license texts #licensing-third-party-attribution
+- [ ] Add the missing JUCE license text #licensing-third-party-attribution
 
   - `docs/licenses/` now carries a text per vendored dependency and `scripts/build_release.py` copies it into every archive.
 
-  - Still missing: zstd (amalgamated sources vendored without upstream's `LICENSE`/`COPYING`) and JUCE (fetched at configure time by `minihost`, AGPL-3.0 or commercial). See `docs/licenses/README.md`.
+  - Still missing: JUCE (fetched at configure time by `minihost`, AGPL-3.0 or commercial). See `docs/licenses/README.md`.
 
 - [ ] Add `THIRD-PARTY.md` recording each dependency's upstream URL and pinned version #licensing-third-party-attribution
 

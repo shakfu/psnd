@@ -17,7 +17,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Same Linux image as `release.yml`.
+        os: [ubuntu-22.04, macos-latest, windows-latest]
         variant:
           - tsf
           - tsf-csound
@@ -50,7 +51,7 @@ jobs:
           - variant: tsf-native
             cmake_args: "-DBUILD_WEBVIEW_HOST=ON"
           # --- os -> platform label mapping ---
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             platform: linux
             binary_path: build/psnd
             artifact_ext: ""

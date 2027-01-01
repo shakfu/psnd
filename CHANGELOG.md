@@ -20,7 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ---
 
-## [Unreleased]
+## [0.5.0]
 
 ### Security
 
@@ -56,6 +56,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 - **`EVENT_RESIZE.rows` is the text area for every host**: the terminal host now subtracts `STATUS_ROWS` itself, matching the web and webview hosts, which already sent text rows. The session previously gave terminal frontends two rows too many.
 
+- **Linux release archives are built on Ubuntu 22.04**: `ubuntu-latest` is now 26.04, and a binary built there can require a newer glibc than older systems have.
+
 ### Removed
 
 - **`--web-host`**: spore accepts only clients on the same machine. Use `ssh -L 8080:127.0.0.1:8080 HOST` from another one. The `X-Psnd-Token` header is gone too; pass `?token=` to `/ws`.
@@ -69,6 +71,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 - **`make test-asan`**: runs the `test-tsf` suite with `PSND_ENABLE_ASAN` in `build-asan/`, so the cached option stays out of `make test`. ASan builds skip stripping `psnd`, so ASan stack traces show function names. All 83 tests pass under it.
 
 ### Fixed
+
+- **Release archives lacked the zstd license**: `docs/licenses/` now has its BSD text.
 
 - **`make` kept the previous MHS variant**: after `make mhs-src` or `make no-mhs`, a plain `make` reused the cached MHS options. Every target now sets them.
 

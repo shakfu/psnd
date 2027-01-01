@@ -38,7 +38,8 @@ jobs:
       # shipping a partial set.
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-latest, windows-latest]
+        # Oldest Ubuntu image: the binary needs the build system's glibc or newer.
+        os: [macos-15, ubuntu-22.04, windows-latest]
         # The "Build All Variants" variants, except `tsf-native`.
         variant:
           - tsf
@@ -52,7 +53,7 @@ jobs:
           # os -> release target label (also used to name the archive)
           - os: macos-15
             target: macos-arm64
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: linux-x86_64
           - os: windows-latest
             target: windows-x86_64
