@@ -2,8 +2,7 @@
 module MicroHs.Version(
   version,
   ) where
-import qualified Prelude()
-import Data.Version
+import qualified Prelude(); import MHSPrelude
 
 version :: Version
-version = makeVersion [0,16,5,0]
+version = makeVersion [0,18,8,0]

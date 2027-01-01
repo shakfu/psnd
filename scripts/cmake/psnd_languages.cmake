@@ -293,6 +293,10 @@ function(psnd_apply_lang_definitions target)
         if(NOT MHS_ENABLE_COMPILATION)
             target_compile_definitions(${target} PRIVATE MHS_NO_COMPILATION)
         endif()
+        # patches/0002: mhs -C saves the cache only when a module changed
+        if(MHS_PATCH_MHS)
+            target_compile_definitions(${target} PRIVATE MHS_CACHE_REFRESH)
+        endif()
         # If using package mode (vs source mode), define MHS_USE_PKG
         if(PSND_MHS_USE_PKG)
             target_compile_definitions(${target} PRIVATE MHS_USE_PKG)

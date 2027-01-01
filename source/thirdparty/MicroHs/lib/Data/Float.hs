@@ -1,6 +1,6 @@
--- Copyright 2025 Lennart Augustsson
+-- Copyright 2025-2026 Lennart Augustsson
 -- See LICENSE file for full license.
-module Data.Float(Float, floatToDouble, doubleToFloat) where
+module Data.Float(Float, floatToDouble, doubleToFloat, castWord32ToFloat, castFloatToWord32) where
 import qualified Prelude()              -- do not import Prelude
 import Primitives
 import Control.Error
@@ -14,7 +14,7 @@ import Data.Floating
 import Data.Fractional
 import Data.Function
 import Data.Integer
-import Data.Integer.Internal(_integerToFloat, _wordToInteger)
+import Data.Integer.Internal(_integerToFloat, _wordToInteger, log2I)
 import Data.Integral
 import Data.List
 import Data.Ord
@@ -24,6 +24,7 @@ import Data.RealFloat
 import Data.RealFrac
 import Data.Num
 import Data.Word.Word
+import Data.Word.Word32
 import {-# SOURCE #-} Numeric.FormatFloat(showFloat)
 import Numeric.Show(showSignedNeg)
 import Text.Show
@@ -40,25 +41,34 @@ instance Num Float where
       EQ ->  0.0
       GT ->  1.0
   fromInteger = _integerToFloat
+  _fromInt = primFloatFromInt
+  _fromWord = primFloatFromWord
 
 instance Fractional Float where
   (/) = primFloatDiv
-  fromRational x =
-    let n = numerator x
-        d = denominator x
-        maxVal = 2 ^ (127::Int)  -- actually bigger, but this converts correctly
-    in  if abs n <= maxVal && d < maxVal then
-          fromInteger n / fromInteger d
-        else
-          let (ne, nm) = scaleToMax maxVal n
-              (de, dm) = scaleToMax maxVal d
-          in  scaleFloat32 (ne - de) (fromInteger nm / fromInteger dm)
-
--- XXX Very inefficient scaling
--- If we get here the number has > 127 bits, so shifting by 64 is fine.
-scaleToMax :: Integer -> Integer -> (Int, Integer)
-scaleToMax m = f 0
-  where f e x = if abs x < m then (e, x) else f (e+64) (x `shiftR` 64)
+  fromRational x
+    | d <= 0    = fromInteger n / fromInteger d   -- Infinity, NaN, -0.0
+    | n < 0     = - toNearest (negate n)
+    | n == 0    = 0
+    | otherwise = toNearest n
+    where
+      n = numerator x
+      d = denominator x
+      -- a/d rounded to nearest, ties to even (a, d > 0).  Pick e so that
+      -- the quotient a/(d*2^e) has 24 bits (fewer for subnormals), divide
+      -- exactly, and round on the remainder.
+      toNearest a =
+        let ratio k = if k < 0 then (a `shiftL` negate k, d) else (a, d `shiftL` k)
+            big k = case ratio k of (a', d') -> a' >= d' `shiftL` 23
+            e0 = log2I a - log2I d - 23       -- quotient is in (2^22, 2^24)
+            e = max (-149) (if big e0 then e0 else e0 - 1)
+            (a', d') = ratio e
+            (q, r) = quotRem a' d'
+            q' = case compare (2*r) d' of
+                   LT -> q
+                   GT -> q + 1
+                   EQ -> if even q then q else q + 1
+        in  scaleFloat32 e (fromInteger q')
 
 instance Eq Float where
   (==) = primFloatEQ
@@ -83,6 +93,8 @@ instance Enum Float where
   pred x = x - 1
   toEnum n = fromIntegral n
   fromEnum = fromInteger . truncate
+  -- NOTE: this intentionally differs from the Haskell Report.
+  -- Use fractionalEnumFrom etc. to get the Report behavior.
   enumFrom = numericEnumFrom
   enumFromThen = numericEnumFromThen
   enumFromTo = numericEnumFromTo
@@ -115,18 +127,20 @@ instance Floating Float where
   asin x = casin x
   acos x = cacos x
   atan x = catan x
+  (**) x y = cpow x y
 
-foreign import ccall "logf"  clog  :: Float -> Float
-foreign import ccall "expf"  cexp  :: Float -> Float
-foreign import ccall "sqrtf" csqrt :: Float -> Float
-foreign import ccall "sinf"  csin  :: Float -> Float
-foreign import ccall "cosf"  ccos  :: Float -> Float
-foreign import ccall "tanf"  ctan  :: Float -> Float
-foreign import ccall "asinf" casin :: Float -> Float
-foreign import ccall "acosf" cacos :: Float -> Float
-foreign import ccall "atanf" catan :: Float -> Float
-foreign import ccall "atan2f" catan2 :: Float -> Float -> Float
-foreign import ccall "scalbnf" cscalbn :: Float -> Int -> Float
+foreign import ccall unsafe "logf"  clog  :: Float -> Float
+foreign import ccall unsafe "expf"  cexp  :: Float -> Float
+foreign import ccall unsafe "sqrtf" csqrt :: Float -> Float
+foreign import ccall unsafe "sinf"  csin  :: Float -> Float
+foreign import ccall unsafe "cosf"  ccos  :: Float -> Float
+foreign import ccall unsafe "tanf"  ctan  :: Float -> Float
+foreign import ccall unsafe "asinf" casin :: Float -> Float
+foreign import ccall unsafe "acosf" cacos :: Float -> Float
+foreign import ccall unsafe "atanf" catan :: Float -> Float
+foreign import ccall unsafe "atan2f" catan2 :: Float -> Float -> Float
+foreign import ccall unsafe "scalbnf" cscalbn :: Float -> Int -> Float
+foreign import ccall unsafe "powf"  cpow  :: Float -> Float -> Float
 
 -- Assumes 32/64 bit floats
 instance RealFloat Float where
@@ -204,3 +218,9 @@ floatToDouble = primFloatToDouble
 
 doubleToFloat :: Double -> Float
 doubleToFloat = primDoubleToFloat
+
+castWord32ToFloat :: Word32 -> Float
+castWord32ToFloat w = primWordToFloatRaw (primUnsafeCoerce w) -- Safety: Word32 is a newtype over Word
+
+castFloatToWord32 :: Float -> Word32
+castFloatToWord32 f = primUnsafeCoerce (primWordFromFloatRaw f) -- Safety: Word32 is a newtype over Word

@@ -1,6 +1,6 @@
--- Copyright 2025 Lennart Augustsson
+-- Copyright 2025-2026 Lennart Augustsson
 -- See LICENSE file for full license.
-module Data.Double(Double, doubleToInt) where
+module Data.Double(Double, doubleToInt, castWord64ToDouble, castDoubleToWord64) where
 import qualified Prelude()              -- do not import Prelude
 import Primitives
 import Control.Error
@@ -13,7 +13,7 @@ import Data.Floating
 import Data.Fractional
 import Data.Function
 import Data.Integer
-import Data.Integer.Internal(_integerToDouble, _wordToInteger)
+import Data.Integer.Internal(_integerToDouble, _wordToInteger, log2I)
 import Data.Integral
 import Data.List
 import Data.Ord
@@ -43,25 +43,34 @@ instance Num Double where
       EQ ->  0.0
       GT ->  1.0
   fromInteger = _integerToDouble
+  _fromInt = primDoubleFromInt
+  _fromWord = primDoubleFromWord
 
 instance Fractional Double where
   (/) = primDoubleDiv
-  fromRational x =
-    let n = numerator x
-        d = denominator x
-        maxVal = 2 ^ (1023::Int)  -- actually bigger, but this converts correctly
-    in  if abs n <= maxVal && d < maxVal then
-          fromInteger n / fromInteger d
-        else
-          let (ne, nm) = scaleToMax maxVal n
-              (de, dm) = scaleToMax maxVal d
-          in  scaleFloat64 (ne - de) (fromInteger nm / fromInteger dm)
-
--- XXX Very inefficient scaling
--- If we get here the number has > 1023 bits, so shifting by 256 is fine.
-scaleToMax :: Integer -> Integer -> (Int, Integer)
-scaleToMax m = f 0
-  where f e x = if abs x < m then (e, x) else f (e+256) (x `shiftR` 256)
+  fromRational x
+    | d <= 0    = fromInteger n / fromInteger d   -- Infinity, NaN, -0.0
+    | n < 0     = - toNearest (negate n)
+    | n == 0    = 0
+    | otherwise = toNearest n
+    where
+      n = numerator x
+      d = denominator x
+      -- a/d rounded to nearest, ties to even (a, d > 0).  Pick e so that
+      -- the quotient a/(d*2^e) has 53 bits (fewer for subnormals), divide
+      -- exactly, and round on the remainder.
+      toNearest a =
+        let ratio k = if k < 0 then (a `shiftL` negate k, d) else (a, d `shiftL` k)
+            big k = case ratio k of (a', d') -> a' >= d' `shiftL` 52
+            e0 = log2I a - log2I d - 52       -- quotient is in (2^51, 2^53)
+            e = max (-1074) (if big e0 then e0 else e0 - 1)
+            (a', d') = ratio e
+            (q, r) = quotRem a' d'
+            q' = case compare (2*r) d' of
+                   LT -> q
+                   GT -> q + 1
+                   EQ -> if even q then q else q + 1
+        in  scaleFloat64 e (fromInteger q')
 
 instance Eq Double where
   (==) = primDoubleEQ
@@ -86,6 +95,8 @@ instance Enum Double where
   pred x = x - 1
   toEnum n = fromIntegral n
   fromEnum = fromInteger . truncate
+  -- NOTE: this intentionally differs from the Haskell Report.
+  -- Use fractionalEnumFrom etc. to get the Report behavior.
   enumFrom = numericEnumFrom
   enumFromThen = numericEnumFromThen
   enumFromTo = numericEnumFromTo
@@ -118,18 +129,20 @@ instance Floating Double where
   asin x = casin x
   acos x = cacos x
   atan x = catan x
+  (**) x y = cpow x y
 
-foreign import ccall "log"  clog  :: Double -> Double
-foreign import ccall "exp"  cexp  :: Double -> Double
-foreign import ccall "sqrt" csqrt :: Double -> Double
-foreign import ccall "sin"  csin  :: Double -> Double
-foreign import ccall "cos"  ccos  :: Double -> Double
-foreign import ccall "tan"  ctan  :: Double -> Double
-foreign import ccall "asin" casin :: Double -> Double
-foreign import ccall "acos" cacos :: Double -> Double
-foreign import ccall "atan" catan :: Double -> Double
-foreign import ccall "atan2" catan2 :: Double -> Double -> Double
-foreign import ccall "scalbn" cscalbn :: Double -> Int -> Double
+foreign import ccall unsafe "log"  clog  :: Double -> Double
+foreign import ccall unsafe "exp"  cexp  :: Double -> Double
+foreign import ccall unsafe "sqrt" csqrt :: Double -> Double
+foreign import ccall unsafe "sin"  csin  :: Double -> Double
+foreign import ccall unsafe "cos"  ccos  :: Double -> Double
+foreign import ccall unsafe "tan"  ctan  :: Double -> Double
+foreign import ccall unsafe "asin" casin :: Double -> Double
+foreign import ccall unsafe "acos" cacos :: Double -> Double
+foreign import ccall unsafe "atan" catan :: Double -> Double
+foreign import ccall unsafe "atan2" catan2 :: Double -> Double -> Double
+foreign import ccall unsafe "scalbn" cscalbn :: Double -> Int -> Double
+foreign import ccall unsafe "pow"  cpow  :: Double -> Double -> Double
 
 -- Assumes 32/64 bit floats
 instance RealFloat Double where
@@ -205,3 +218,9 @@ encodeFloat64 mant expn = scaleFloat64 expn (fromInteger mant)
 
 doubleToInt :: Double -> Int
 doubleToInt = primDoubleToInt
+
+castWord64ToDouble :: Word64 -> Double
+castWord64ToDouble = primWord64ToDoubleRaw
+
+castDoubleToWord64 :: Double -> Word64
+castDoubleToWord64 = primWord64FromDoubleRaw

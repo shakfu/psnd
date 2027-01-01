@@ -1,4 +1,4 @@
--- Copyright 2023 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module Data.Integer(
   Integer,
@@ -6,6 +6,8 @@ module Data.Integer(
   _intListToInteger,
   ) where
 import qualified Prelude()              -- do not import Prelude
+import Primitives(primSeq)
+import Control.Exception.Internal(throw, ArithException(DivideByZero))
 import Data.Bits.Base
 import Data.Bool
 import Data.Enum
@@ -13,7 +15,7 @@ import Data.Eq
 import Data.Int.Int
 import Data.Integer.Internal
 import Data.Integral
-import Data.List
+import Data.OldList
 import Data.Maybe_Type
 import Data.Num
 import Data.Ord
@@ -55,10 +57,24 @@ instance Num Integer where
       EQ -> zeroI
       GT -> oneI
   fromInteger x = x
+  _fromInt = _intToInteger
+  _fromWord = _wordToInteger
 
 instance Integral Integer where
-  quotRem = quotRemI
+  quot x y =
+    if y == 0 then throw DivideByZero else quotI x y
+  rem x y =
+    if y == 0 then throw DivideByZero else remI x y
+  div x y =
+    if y == 0 then throw DivideByZero else divI x y
+  mod x y =
+    if y == 0 then throw DivideByZero else modI x y
+  quotRem x y =
+    if y == 0 then throw DivideByZero else quotRemI x y
+  divMod x y =
+    if y == 0 then throw DivideByZero else divModI x y
   toInteger x = x
+  _gcd = gcdI
 
 instance Real Integer where
   toRational i = _integerToRational i
@@ -117,6 +133,8 @@ _integerToIntList i = if i < 0 then (-1::Int) : f (-i) else f i
 
 _intListToInteger :: [Int] -> Integer
 _intListToInteger [] = _intToInteger 0
-_intListToInteger ads@(x : ds) = if x == -1 then - f ds else f ads
-  where f = foldr (\ d a -> a * integerListBase + toInteger d) 0
-
+_intListToInteger ads@(x : ds) = if x == -1 then - f 0 (reverse ds) else f 0 (reverse ads)
+  where f a [] = a
+        f a (d:ys) =
+          let a' = a * integerListBase + toInteger d
+          in  primSeq a' (f a' ys)

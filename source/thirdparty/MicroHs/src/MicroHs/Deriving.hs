@@ -1,4 +1,4 @@
-module MicroHs.Deriving(deriveStrat, expandField, mkGetName, etaReduce, mkTypeableInst) where
+module MicroHs.Deriving(deriveStrat, expandField, mkGetName, getPrefix, etaReduce, mkTypeableInst, largeRecordFieldLimit) where
 import qualified Prelude(); import MHSPrelude
 import Control.Monad
 import Data.Char
@@ -6,6 +6,7 @@ import Data.Function
 import Data.List
 import Data.Maybe(fromMaybe)
 import MicroHs.Builtin
+import MicroHs.Error(mhsError)
 import MicroHs.Expr
 import MicroHs.Fixity(defaultFixity)
 import MicroHs.Ident
@@ -36,7 +37,7 @@ deriveStrat mctx newt lhs cs strat (narg, acls) =  -- narg is the number of argu
     DerStock                      -> deriveNoHdr mctx narg lhs cs  cls
     DerNewtype | newt             -> newtypeDer  mctx narg lhs  c acls =<< getVia narg lhs c
     DerAnyClass                   -> anyclassDer mctx narg lhs     cls
-    DerVia via | newt             -> newtypeDer  mctx narg lhs  c acls via
+    DerVia via                    -> newtypeDer  mctx narg lhs  c acls via
     _                             -> cannotDerive lhs cls
   where useNewt d = unIdent (getAppCon d) `notElem`
           ["Data.Data_Class.Data", "Data.Typeable.Typeable", "GHC.Generics.Generic", "GHC.Generics.Generic1",
@@ -113,6 +114,12 @@ expandField def@(Data    lhs cs ds) | not (doNotDerive ds) = (++ [def]) <$> genH
 expandField def@(Newtype lhs  c ds) | not (doNotDerive ds) = (++ [def]) <$> genHasFields lhs [c]
 expandField def                                            = return [def]
 
+-- Records with more fields than this skip the generated SetField
+-- instances; record updates on them go through case desugaring instead
+-- (see needDsCase in MicroHs.TypeCheck, which uses the same limit).
+largeRecordFieldLimit :: Int
+largeRecordFieldLimit = 64
+
 genHasFields :: LHS -> [Constr] -> T [EDef]
 genHasFields lhs cs = do
   let -- filter out fields with existential variables, the selector type makes no sense for there.
@@ -121,10 +128,15 @@ genHasFields lhs cs = do
                                      , let evs = map idKindIdent evks  -- existential variables
                                      , (fld, (_, ty)) <- fs
                                      , null (freeTyVars [ty] `intersect` evs) ]
-  concat <$> mapM (genHasField lhs cs) fldtys
+      -- Large records skip the SetField instance: one instance per field,
+      -- each rebuilding the whole constructor, is quadratic in the number
+      -- of fields. Record updates on large records are desugared via case
+      -- (see needDsCase) instead.
+      largeRec = any (> largeRecordFieldLimit) [ length fs | Constr _ _ _ _ (Right fs) <- cs ]
+  concat <$> mapM (genHasField largeRec lhs cs) fldtys
 
-genHasField :: LHS -> [Constr] -> (Ident, EType) -> T [EDef]
-genHasField (tycon, iks) cs (fld, fldty) = do
+genHasField :: Bool -> LHS -> [Constr] -> (Ident, EType) -> T [EDef]
+genHasField largeRec (tycon, iks) cs (fld, fldty) = do
   mn <- gets moduleName
   let loc = getSLoc tycon
       qtycon = qualIdent mn tycon
@@ -146,13 +158,17 @@ genHasField (tycon, iks) cs (fld, fldty) = do
       conEqnGet (Constr _ _ c _ (Left ts))   = eEqn [eApps (EVar c) (map (const eDummy) ts)] undef
       conEqnGet (Constr _ _ c _ (Right fts)) = eEqn [conApp] $ if fld `elem` fs then rhs else undef
         where fs = map fst fts
-              conApp = eApps (EVar c) (map EVar fs)
+              -- Bind only the wanted field; dummies elsewhere keep
+              -- selector desugaring linear in the number of fields.
+              conApp = eApps (EVar c) [ if f == fld then eFld else eDummy | f <- fs ]
               rhs = eFld
       conEqnSet (Constr _ _ c _ (Left ts))   = eEqn [eDummy, eApps (EVar c) (map (const eDummy) ts)] undef
       conEqnSet (Constr _ _ c _ (Right fts)) = eEqn [eDummy, conApp] $ if fld `elem` fs then rhs else undef
         where fs = map fst fts
-              conApp = eApps (EVar c) (map EVar fs)
-              rhs = eLam [eFld] conApp
+              -- The updated field is shadowed by eLam below, so bind a
+              -- dummy for it in the pattern.
+              conApp = eApps (EVar c) [ if f == fld then eDummy else EVar f | f <- fs ]
+              rhs = eLam [eFld] (eApps (EVar c) (map EVar fs))
       getName = mkGetName tycon fld
 
       -- XXX A hack, we can't handle forall yet.
@@ -162,14 +178,17 @@ genHasField (tycon, iks) cs (fld, fldty) = do
   pure $ [ Sign [getName] $ eForall iks $ lhsToType (qtycon, iks) `tArrow` fldty
          , Fcn getName $ map conEqnGet cs ]
     ++ if not (validType fldty) then [] else
-         [ Instance hdrGet [Fcn igetField [eEqn [eDummy] $ EVar getName] ] []
-         , Instance hdrSet [Fcn isetField $ map conEqnSet cs] []
-         ]
+         Instance hdrGet [Fcn igetField [eEqn [eDummy] $ EVar getName] ] [] :
+           if largeRec then [] else
+             [ Instance hdrSet [Fcn isetField $ map conEqnSet cs] [] ]
 
 -- Given a (qualified) type name and a field name,
 -- return the name of the selector function.
 mkGetName :: Ident -> Ident -> Ident
-mkGetName tycon fld = qualIdent (mkIdent "get$") $ qualIdent tycon fld
+mkGetName tycon fld = qualIdent (mkIdent getPrefix) $ qualIdent tycon fld
+
+getPrefix :: String
+getPrefix = "get$"
 
 --------------------------------------------
 
@@ -750,6 +769,9 @@ getViaM narg (_, iks) con =
 getVia :: Int -> LHS -> Constr -> T EType
 getVia narg lhs con = maybe (tcError (getSLoc lhs) "Bad newtype deriving") return $ getViaM narg lhs con
 
+identCoerce :: Ident
+identCoerce = mkBuiltin noSLoc "coerce"
+
 newtypeDer :: StandM -> Int -> LHS -> Constr -> EConstraint -> EType -> T [EDef]
 newtypeDer mctx narg lhs@(_tycon, iks) _con acls viaty = do
   let loc = getSLoc cls
@@ -806,7 +828,7 @@ newtypeDer mctx narg lhs@(_tycon, iks) _con acls viaty = do
                      _ -> mty
             msign = Sign [mi] (qvar nty)
             qmi = EQVar (EVar $ qualIdent clsQual mi) amty   -- Use a qualified name for the method
-            body = Fcn mi [eEqn [] $ eAppI2 (mkBuiltin loc "coerce") (ETypeArg $ qvar vty) qmi]
+            body = Fcn mi [eEqn [] $ eAppI2 (setSLocIdent loc identCoerce) (ETypeArg $ qvar vty) qmi]
 --        traceM $ "mkMethod: mi=" ++ show mi ++ "\n  mty=" ++ show mty ++ "\n  tvs=" ++ show tvs ++ "\n  newtys=" ++ show newtys ++ "\n  viaty=" ++ show viaty ++ "\n  nty=" ++ show nty ++ "\n  vty=" ++ show vty
         unless (length tvs == length newtys) $
           mhsError "mkMethod: arity"

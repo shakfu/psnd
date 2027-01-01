@@ -3,23 +3,23 @@ import qualified Prelude(); import MHSPrelude
 import Data.Char
 import Data.List
 import Data.Maybe
-import Data.Version
-import Control.Exception
 import MicroHs.Compile
 import MicroHs.CompileCache
 import MicroHs.Desugar(LDef)
+import MicroHs.Error(mhsError, errLoc, formatMhsError)
 import MicroHs.Exp(Exp(Var))
-import MicroHs.Expr(showEType, EModule(..), EDef(..), Expr(EVar))
+import MicroHs.Expr(showEType, EModule(..), EDef(..), Expr(EVar, EForall, EApp), QForm(..), EType, EConstraint, Constr(..), IdKind(..), idKindIdent, ImpType(..), getImplies)
 import MicroHs.Flags
-import MicroHs.Ident(mkIdent, Ident, unIdent, isIdentChar, SLoc(..), slocIdent, isNoSLoc)
+import MicroHs.Ident(mkIdent, Ident, unIdent, isIdentChar, {-SLoc(..),-} slocIdent, isNoSLoc, unQualString, showIdent, unQualIdent, isOperChar, dummyIdent)
 import qualified MicroHs.IdentMap as M
 import MicroHs.List
 import MicroHs.Parse
+import MicroHs.PkgInstall(IndexEntry, installInteractive)
 import MicroHs.StateIO
 import MicroHs.SymTab(Entry(..), stEmpty, stKeysGlbU, stLookup)
 import MicroHs.Translate
-import MicroHs.TCMonad(TCState(..), tcStateToXTCState)
-import MicroHs.TypeCheck(TModule(..), Symbols)
+import MicroHs.TCMonad(TCState(..), tcStateToXTCState, ClassInfo(..))
+import MicroHs.TypeCheck(TModule(..), Symbols, GlobTables(..), TypeExport(..), ValueExport(..), isInstId)
 import MicroHs.Version
 import Unsafe.Coerce
 import System.Console.SimpleReadline
@@ -27,8 +27,8 @@ import System.Cmd
 import System.Environment
 import System.FilePath
 import System.IO
+import System.IO.TimeMilli
 import Text.Printf
-import Text.Read(readMaybe)
 --import System.IO.TimeMilli
 
 defaultEditor :: String
@@ -40,10 +40,16 @@ data IState = IState {
   isCache   :: Cache,
   isSymbols :: Symbols,
   isStats   :: Bool,
+  isCompStats :: Bool,
+  isType    :: Bool,
+  isColor   :: Bool,
+  isPrompt  :: String,
+  isPrompt2 :: String,
   isCComp   :: (Int, TCState, TranslateMap),
   isHistory :: FilePath,
   isErrLine :: Int,
-  isErrFile :: FilePath
+  isErrFile :: FilePath,
+  isPkgIndex :: Maybe [IndexEntry]
   }
 
 -- To speed up interactive use, the state of the symbol table after
@@ -55,11 +61,17 @@ type I a = StateIO IState a
 
 mainInteractive :: Flags -> [String] -> IO ()
 mainInteractive flags mdls = do
-  putStrLn $ "Welcome to interactive MicroHs, version " ++ showVersion version
-  putStrLn $ "Integer implemented with " ++
-    if wantGMP then "GMP" else if wantImath then "imath" else "Haskell"
+  when (verbosityGT flags (-1)) $ do
+    putStrLn $ "Welcome to interactive MicroHs, version " ++ showVersion version
+    putStrLn $ "Integer implemented with " ++
+      if wantGMP then "GMP" else if wantImath then "imath" else "Haskell"
+{-
+  bootTime <- getBootTimeMicro
+  now <- getTimeMicro
+  putStrLn $ "time=" ++ show (now - bootTime) ++ "us"
+-}
   mhome <- lookupEnv "HOME"
-  let flags' = flags{ loading = True }
+  let flags' = flags{ loading = verbosityGT flags (-1) }
       hist = maybe mhsi (</> mhsi) mhome
       mhsi = ".mhsi"
   _ <- runStateIO startInteractive =<< startIState flags' mdls hist
@@ -81,7 +93,16 @@ startIState flags mdls hist = do
   ccash <- getCached flags
   cash <- loadEmbedded flags ccash
   let startMdl = preamble ++ unlines (map ("import " ++) mdls)
-  return $ IState startMdl flags cash noSymbols False (-1, error "tcstate", M.empty) hist 1 ""
+{-
+  bootTime <- getBootTimeMicro
+  now <- getTimeMicro
+  putStrLn $ "time=" ++ show (now - bootTime) ++ "us"
+-}
+  return $ IState { isLines = startMdl, isFlags = flags, isCache = cash
+                  , isSymbols = noSymbols, isStats = False, isCompStats = False
+                  , isType = False, isColor = False
+                  , isPrompt = "mhs> ", isPrompt2 = "mhs| ", isCComp = (-1, error "tcstate", translateMapEmpty)
+                  , isHistory = hist, isErrLine = 1, isErrFile = "", isPkgIndex = Nothing }
 
 noSymbols :: Symbols
 noSymbols = (stEmpty, stEmpty)
@@ -102,30 +123,50 @@ startInteractive = do
   is <- get
   liftIO $ maybeSaveCache (isFlags is) (isCache is)
   let line "" = return ()
-      line ('r':r) = do _ <- command r; return ()
+      line (':':r) = do _ <- command r; return ()
       line s = oneline s
   rc <- liftIO (catch (lines <$> readFile ".mhsi_rc") (\ (_ :: SomeException) -> return []))
   mapM_ line rc
-  putStrLnI "Type ':quit' to quit, ':help' for help"
+  when (verbosityGT (isFlags is) (-1)) $
+    putStrLnI "Type ':quit' to quit, ':help' for help"
+{-
+  liftIO $ do bootTime <- getBootTimeMicro
+              now <- getTimeMicro
+              putStrLn $ "time=" ++ show (now - bootTime) ++ "us"
+-}
   repl
 
-repl :: I ()
-repl = do
+getLineI :: String -> I (Maybe String)
+getLineI prompt = do
   mdls <- gets (cachedModuleNames . isCache)
   syms <- gets isSymbols
   stdinFlag <- gets (useStdin . isFlags)
   hist <- gets isHistory
-  ms <- liftIO $
+  liftIO $
     if stdinFlag then do
-      putStr "> "
+      putStr prompt
       hFlush stdout
       es <- try getLine
       case es of
         Left  (_::SomeException) -> return Nothing
         Right s                  -> return (Just s)
     else do
-      ms <- getInputLineHistComp (return . complete mdls syms) hist "> "
+      ms <- getInputLineHistComp (return . complete mdls syms) hist prompt
       return (ms <|> Just "")  -- ignore ^D
+
+evalLine :: String -> I ()
+evalLine s = do
+  t1 <- liftIO getTimeMilli
+  oneline s
+  t2 <- liftIO getTimeMilli
+  cstat <- gets isCompStats
+  when cstat $
+    putStrLnI $ "(" ++ show (t2 - t1) ++ "ms compile)"
+
+repl :: I ()
+repl = do
+  prompt <- gets isPrompt
+  ms <- getLineI prompt
   let bye = putStrLnI "Bye"
   case ms of
     Nothing -> bye
@@ -136,33 +177,55 @@ repl = do
           c <- command r
           if c then repl else bye
         _ -> do
-          oneline s
+          evalLine s
           repl
 
+multiline :: I ()
+multiline = loop []
+  where
+    loop acc = do
+      prompt <- gets isPrompt2
+      ms <- getLineI prompt
+      case ms of
+        Nothing -> return ()
+        Just s
+          | trim s == ":}" ->
+            let blk = unlines (reverse acc)
+            in  unless (all isSpace blk) $ evalLine blk
+          | otherwise -> loop (s : acc)
+    trim = reverse . dropWhile isSpace . reverse . dropWhile isSpace
+
 command :: String -> I Bool
-command s =
-  let fw = (!!0) . words . fst in
-  case words s of
-    [] -> return True
-    c : ws ->
-      case filter (isPrefixOf c . fw) commands of
-        [] -> do
-          putStrLnI "Unrecognized command"
-          return True
-        [(_, cmd)] ->
-          cmd (unwords ws)
-        xs -> do
-          putStrLnI $ "Ambiguous command: " ++ unwords (map fw xs)
-          return True
+command s = do
+  let fw = (!!0) . words . fst
+      -- split string into command and rest
+      (c, rest) = break isSpace $ dropWhile isSpace s
+      arg = dropWhile isSpace rest
+  if null c then
+    return True
+   else
+    case filter (isPrefixOf c . fw) commands of
+      [] -> do
+        putStrLnI "Unrecognized command"
+        return True
+      [(_, cmd)] -> do
+        cmd arg
+      xs -> do
+        putStrLnI $ "Ambiguous command: " ++ unwords (map fw xs)
+        return True
 
 commands :: [(String, String -> I Bool)]
 commands =
   [ ("quit        quit MicroHs",
      const $ return False
     )
+  , ("{           start multi-line input (end with :})", const $ do
+      multiline
+      return True
+    )
   , ("clear       clear all definitions", const $ do
       updateLines (const preamble)
-      modify $ \ is -> is{ isCache = emptyCache, isSymbols = noSymbols }
+      reload
       return True
     )
   , ("reload      reload modules", const $ do
@@ -171,14 +234,20 @@ commands =
     )
   , ("delete PRE  delete definition(s) with prefix PRE", \ line -> do
       updateLines (unlines . filter (not . isPrefixOf line) . lines)
+      -- An import may be gone, so the state of the imports must be recomputed.
+      modify $ \ is -> is{ isCComp = (-1, undefined, undefined) }
       return True
     )
   , ("type EXPR   show type of EXPR", \ line -> do
-      showType line
+      showType (dropWhileEnd isSpace line) line
       return True
     )
   , ("kind TYPE   show kind of TYPE", \ line -> do
       showKind line
+      return True
+    )
+  , ("browse MOD  show what module MOD exports", \ line -> do
+      browse line
       return True
     )
   , ("main ARGS   run main with arguments", \ line -> do
@@ -199,6 +268,10 @@ commands =
     )
   , ("find NAME   find definition of NAME", \ line -> do
       finds line
+      return True
+    )
+  , ("install [P] install package (file, URL, or name; empty lists)", \ line -> do
+      installPkgCmd line
       return True
     )
   , ("help        this text", help
@@ -223,18 +296,44 @@ help = const $ do
 setOptions :: String -> I ()
 setOptions "" = do
   stats <- gets isStats
+  compStats <- gets isCompStats
+  prompt <- gets isPrompt
+  prompt2 <- gets isPrompt2
+  typ <- gets isType
+  color <- gets isColor
   flags <- gets isFlags
   putStrLnI "Current flags: (use + to set and - to unset)"
-  putStrLnI $ "  " ++ (if stats then "+" else "-") ++ "s"
+  putStrLnI $ "  " ++ (if stats     then "+" else "-") ++ "s"
+  putStrLnI $ "  " ++ (if compStats then "+" else "-") ++ "c"
+  putStrLnI $ "  " ++ (if typ       then "+" else "-") ++ "t"
+  putStrLnI $ "  " ++ (if color     then "+" else "-") ++ "color"
   putStrLnI $ "  path=" ++ intercalate ":" (srcPaths flags)
+  putStrLnI $ "  prompt=" ++ prompt
+  putStrLnI $ "  prompt-cont=" ++ prompt2
 setOptions "+s" = do
   modify $ \ is -> is{ isStats = True }
 setOptions "-s" = do
   modify $ \ is -> is{ isStats = False }
-setOptions s | Just p <- stripPrefix "path=" s =
+setOptions "+c" = do
+  modify $ \ is -> is{ isCompStats = True }
+setOptions "-c" = do
+  modify $ \ is -> is{ isCompStats = False }
+setOptions "+t" = do
+  modify $ \ is -> is{ isType = True }
+setOptions "-t" = do
+  modify $ \ is -> is{ isType = False }
+setOptions "+color" = do
+  modify $ \ is -> is{ isColor = True }
+setOptions "-color" = do
+  modify $ \ is -> is{ isColor = False }
+setOptions ('p':'a':'t':'h':'=':p) =
   modify $ \ is -> is{ isFlags = (isFlags is){ srcPaths = splitColonPath p } }
+setOptions ('p':'r':'o':'m':'p':'t':'=':p) =
+  modify $ \ is -> is{ isPrompt = p }
+setOptions ('p':'r':'o':'m':'p':'t':'-':'c':'o':'n':'t':'=':p) =
+  modify $ \ is -> is{ isPrompt2 = p }
 setOptions _ =
-  putStrLnI "Unknown flag.  Known flags: +s, -s"
+  putStrLnI "Unknown flag.  Known flags: +s, -s, +c, -c, +color, -color, path=PATH, prompt=STR, prompt2=STR"
 
 reload :: I ()
 reload = do
@@ -258,17 +357,8 @@ helpText = "\
 updateLines :: (String -> String) -> I ()
 updateLines f = modify $ \ is -> is{ isLines = f (isLines is) }
 
---updateCache :: (Cache -> Cache) -> I ()
---updateCache f = modify $ \ is -> is{ isCache = f (isCache is) }
-
---setSyms :: Symbols -> I ()
---setSyms syms = modify $ \ is -> is{ isSymbols = syms }
-
 interactiveName :: String
 interactiveName = "Interactive"
-
---interactiveId :: Ident
---interactiveId = mkIdent interactiveName
 
 itName :: String
 itName = "_it"
@@ -281,7 +371,7 @@ itIOName = "_itIO"
 
 mkIt :: String -> String
 mkIt l =
-  itName ++ " = " ++ l ++ "\n"
+  itName ++ " =\n" ++ unlines (map ("  " ++) (lines l))
 
 mkItIO :: Flags -> Bool -> String -> String
 mkItIO flgs stats l =
@@ -296,69 +386,110 @@ mkTypeIt l =
   "type " ++ itTypeName ++ " = " ++ l ++ "\n"
 
 err :: SomeException -> I ()
-err e = do
-  let msg = displayException e
-  case parseError msg of
-    Just (f, l) -> modify $ \ is -> is{ isErrFile = f, isErrLine = l }
-    Nothing -> return ()
-  liftIO $ err' msg
+err e =
+  case fromException e of
+    Just e' -> do
+      case errLoc e' of
+        Just loc@(SLoc f l _) | not (isNoSLoc loc) -> modify $ \ is -> is{ isErrFile = f, isErrLine = l }
+        _ -> return ()
+      color <- gets isColor
+      err' $ formatMhsError color e'
+    _  -> err' =<< wrapColor 91 ("*** Exception: " ++ displayException e)
 
--- Try to find a file and line number
--- XXX We should have a special exception instead of parsing the message string.
-parseError :: String -> Maybe (FilePath, Int)
-parseError s =
-  case words s of
-    "error:" : ('"' : sfile) : "line" : sline : _ |
-      Just file <- stripSuffix "\":" sfile,
-      Just line <- stripSuffix "," sline >>= readMaybe -> Just (file, line)
-    _ -> Nothing
+err' :: String -> I ()
+err' s = liftIO $ putStrLn s
 
-err' :: String -> IO ()
-err' s = putStrLn $ "*** Exception: " ++ s
+wrapColor :: Int -> String -> I String
+wrapColor c s = do
+  color <- gets isColor
+  return $ if color then "\ESC[" ++ show c ++ "m" ++ s ++ "\ESC[0m" else s
+
+unindent :: String -> String
+unindent s =
+  let ls = lines s
+      nonEmpty = filter (not . all isSpace) ls
+  in  case nonEmpty of
+        [] -> ""
+        _  ->
+          let n = minimum (map (length . takeWhile (== ' ')) nonEmpty)
+          in  unlines (map (drop n) ls)
+
+stripLet :: String -> Maybe String
+stripLet ('l':'e':'t':r) | null r || isSpace (head r) = Just (unindent ("   " ++ r))
+stripLet _ = Nothing
 
 oneline :: String -> I ()
 oneline aline = do
-  let line = dropWhile isSpace aline
-  ls <- gets isLines
+  let line = unindent aline
+      exprInput =
+        case lines line of
+          [l] -> l
+          ls' -> "{\n" ++ unlines (map ("  " ++) ls') ++ "}"
   stats <- gets isStats
-  let lls = ls ++ line ++ "\n"
-      def = do
+  let def lls = do
         defTest <- tryCompile lls
         case defTest of
           Right _ -> do
             updateLines (const lls)
           Left  e -> err e
-      expr = do
+      expr ln = do
 --        t1 <- liftIO getTimeMilli
         flgs <- gets isFlags
-        exprTest <- tryCompile (ls ++ "\n" ++ mkItIO flgs stats line)
+        ls <- gets isLines
+        exprTest <- tryCompile (ls ++ "\n" ++ mkItIO flgs stats ln)
         case exprTest of
           Right (m, _) -> do
-            evalExpr m
+            evalExpr ln m
 {-
             t2 <- liftIO getTimeMilli
             when (stats) $
               liftIO $ putStrLn $ "total " ++ show (t2 - t1) ++ "ms"
 -}
-          Left  e -> err e
+          Left  e -> do
+            case fromException e of
+              Just (MhsUndefError _ _ i) | let u = unQualString i, i /= u -> do
+                -- We have an undefined qualified identifier.
+                -- Add a qualified import for the module (if it doesn't exist),
+                -- if that succeeds, rerun the expression.
+                let mdl = fromJust $ stripSuffix ("." ++ u) i
+                    imp = "import qualified " ++ mdl
+                if imp `elem` lines ls then
+                  -- Already imported
+                  err e
+                 else do
+                  let lls = ls ++ imp ++ "\n"
+                  defTest <- tryCompile lls
+                  case defTest of
+                    Right _ -> do
+                      -- Adding the import succeeded, so try again
+                      updateLines (const lls)
+                      expr ln
+                    Left  _ -> err e
+              _ -> err e
   -- A small hack, if we import something we have already imported
   -- in exactly the same way, we just reload instead.  This is to avoid
   -- building up multiple imports.
-  if take 1 (words line) == ["import"] && line `elem` lines ls then
+  ls <- gets isLines
+  let trimmed = dropWhile isSpace aline
+  if take 1 (words line) == ["import"] && trimmed `elem` lines ls then
     reload
-   else 
+   else
     -- First try to parse as a definition,
-    tryParse pTopModule lls def $ \ _ ->
+    tryParse pTopModule (ls ++ line) def $ \ _ ->
       -- if that fails, parse as an expression.
-      tryParse pExprTop line expr $
-        liftIO . err'
+      tryParse pExprTop exprInput (const $ expr line) $ \ msg ->
+        -- finally, try to strip an initial 'let' and parse as a definition
+        let emsg = err' msg in
+        case stripLet line of
+          Just line' -> tryParse pTopModule (ls ++ line') def $ const emsg
+          Nothing    -> emsg
 
 tryParse :: forall a . -- Show a =>
-            P a -> String -> I () -> (String -> I ()) -> I ()
+            P a -> String -> (String -> I ()) -> (String -> I ()) -> I ()
 tryParse p s ok bad =
   case parse p "" s of
-    Right _ -> ok
-    Left  e -> bad e
+    Right _ -> ok s
+    Left  e -> bad (show e)
 
 tryCompile :: String -> I (Either SomeException ([LDef], TCState))
 tryCompile file = trySIO $ compile file
@@ -373,13 +504,16 @@ compile file = do
   flgs <- gets isFlags
   cash <- gets isCache
 --  putStrLnI $ " tryCompile compile " ++ show mdl'
-  ((dmdl, _, tcstate'), _) <- liftIO $ runStateIO (compileInteractive flgs mdl') cash
+  ((dmdl, syms, tcstate'), _) <- liftIO $ runStateIO (compileInteractive flgs mdl') cash
   cmdl <- liftIO $ evaluate $ compileToCombinators dmdl
 --  putStrLnI $ " tryCompile dmdl = " ++ (show $ tBindingsOf dmdl)
+  -- The symbols for completion are the imported ones and the ones defined here.
+  -- (updateTCStateCache only has the imported ones, and only when the imports change.)
+  modify $ \ is -> is{ isSymbols = syms }
   return (tBindingsOf cmdl, tcstate')
 
-evalExpr :: [LDef] -> I ()
-evalExpr cmdl = do
+evalExpr :: String -> [LDef] -> I ()
+evalExpr ln cmdl = do
 --  putStrLnI $ "evalExpr: " ++ show cmdl
   (_, _, tmap) <- gets isCComp
   let ares = translateWithMap tmap (cmdl, Var $ mkIdent (interactiveName ++ "." ++ itIOName))
@@ -391,16 +525,19 @@ evalExpr cmdl = do
       mio <- liftIO $ try val
       case mio of
         Left  e -> err e
-        Right _ -> return ()
+        Right _ -> do
+          typ <- gets isType
+          when typ $
+            showType "" ln
 
-showType :: String -> I ()
-showType line = do
+showType :: String -> String -> I ()
+showType prefix line = do
   ls <- gets isLines
   res <- tryCompile (ls ++ "\n" ++ mkIt line)
   case res of
     Right (_, tcs) -> do
       case stLookup "" (mkIdent itName) (valueTable tcs) of
-        Right (Entry _ t) -> putStrLnI $ showEType t
+        Right (Entry _ t) -> putStrLnI $ prefix ++ " :: " ++ showEType (plainType t)
         _ -> error "showType"
     Left  e -> err e
 
@@ -414,6 +551,116 @@ showKind line = do
         Right (Entry _ t) -> putStrLnI $ showEType t
         _ -> error "showKind"
     Left  e -> err e
+
+-- Show what a module exports, like ghci's :browse, with unqualified names.
+-- A module that has not been loaded is compiled (or loaded from its package),
+-- and kept in the cache, but it is not imported.
+browse :: String -> I ()
+browse line =
+  case words line of
+    [m] -> do
+      flags <- gets isFlags
+      cash <- gets isCache
+      res <- trySIO $ liftIO $ do
+        ((tm, _, _), ch) <- runStateIO (compileModuleCached flags ImpNormal (mkIdent m)) cash
+        let ls = browseModule (getCacheTables ch) tm
+        _ <- evaluate (length (concat ls))   -- any error happens here, inside trySIO
+        return (ls, ch)
+      case res of
+        Left e -> err e
+        Right (ls, ch) -> do
+          modify $ \ is -> is{ isCache = ch }
+          mapM_ putStrLnI ls
+    _ -> putStrLnI "Usage: :browse MODULE"
+
+-- The exported types, with their constructors or methods, then the other exported values,
+-- sorted by name.
+-- Types are shown without their top level foralls, like ghci does.
+browseModule :: GlobTables -> TModule a -> [String]
+browseModule g tm =
+  concatMap browseType (tTypeExps tm) ++
+  [ showName i ++ " :: " ++ showEType (plainType t)
+  | ValueExport i (Entry _ t) <- sortBy byName (tValueExps tm)
+  , i `notElem` assocs, not (isInstId i), not (isInternal i) ]
+  where
+    byName (ValueExport i _) (ValueExport j _) = compare (showIdent i) (showIdent j)
+    -- Generated names, like field getters, look like get$.T.f
+    isInternal i =
+      case showIdent i of
+        c:cs -> not (isOperChar c) && '$' `elem` cs
+        _    -> False
+    -- Constructors, fields, and methods, which are shown with their type.
+    assocs = [ i | TypeExport _ _ vs <- tTypeExps tm, ValueExport i _ <- vs ]
+    browseType (TypeExport i (Entry e k) vs) =
+      let exported = [ v | ValueExport v _ <- vs ]
+          isExported = (`elem` exported) . unQualIdent
+          hdr kw vks = kw ++ " " ++ unwords (showName i : map (showIdent . idKindIdent) vks)
+      in  case e of
+            EVar qi | Just (ClassInfo vks sups _ ms _) <- M.lookup qi (gClassTable g) ->
+              let ms' = [ (m, t) | (m, t) <- ms, isExported m ]
+              in  (hdr ("class" ++ showContext sups) vks ++ (if null ms' then "" else " where")) :
+                  [ "  " ++ showName (unQualIdent m) ++ " :: " ++ showEType (methodType t) | (m, t) <- ms' ]
+            EVar qi | Just (EForall _ vks t) <- M.lookup qi (gSynTable g) ->
+              [hdr "type" vks ++ " = " ++ showEType t]
+            EVar qi | Just d <- M.lookup qi (gDataTable g) ->
+              case d of
+                Data (_, vks) cs _ ->
+                  [hdr "data" vks ++ showConstrs [ c | c@(Constr _ _ ci _ _) <- cs, isExported ci ]]
+                Newtype (_, vks) c@(Constr _ _ ci _ _) _ ->
+                  [hdr "newtype" vks ++ showConstrs [ c | isExported ci ]]
+                _ -> [hdr "data" [] ++ " :: " ++ showEType k]
+            _ -> [hdr "data" [] ++ " :: " ++ showEType k]
+    -- Only the exported constructors are shown.
+    showConstrs [] = ""
+    showConstrs cs = " = " ++ intercalate " | " (map showConstr cs)
+    showConstr (Constr _ _ c True (Left [st1, st2])) =
+      unwords [showSType (any isOp) st1, showIdent c, showSType (any isOp) st2]
+    showConstr (Constr _ _ c _ (Left sts)) = unwords (showName c : map (showSType ((> 1) . length)) sts)
+    showConstr (Constr _ _ c _ (Right fs)) =
+      showName c ++ " { " ++ intercalate ", " [ showName f ++ " :: " ++ showSType (const False) st | (f, st) <- fs ] ++ " }"
+    -- Show a constructor argument, with parentheses if its top level words need them.
+    -- An argument of a prefix constructor needs them if it has more than one word,
+    -- and an argument of an infix constructor if it has an operator (like ->).
+    showSType needParens (strict, t) =
+      let str = showEType (plainType t)
+      in  (if strict then "!" else "") ++
+          (if needParens (topWords str) then "(" ++ str ++ ")" else str)
+    isOp (c:_) = isOperChar c
+    isOp _     = False
+    -- The words of a type that are not inside brackets.
+    topWords = go (0::Int) ""
+      where go _ w [] = word w []
+            go n w (c:cs) | c `elem` "([" = go (n+1) (c:w) cs
+                          | c `elem` ")]" = go (n-1) (c:w) cs
+                          | c == ' ' && n == 0 = word w (go n "" cs)
+                          | otherwise = go n (c:w) cs
+            word w ws = if null w then ws else reverse w : ws
+    -- A method type is forall vs . C vs => t, and t is shown.
+    methodType :: EType -> EType
+    methodType (EForall _ _ t) = methodType t
+    methodType t | Just (_, t') <- getImplies t = plainType t'
+                 | otherwise = plainType t
+    showContext :: [EConstraint] -> String
+    showContext []  = ""
+    showContext [c] = " " ++ showEType c ++ " =>"
+    showContext cs  = " (" ++ intercalate ", " (map showEType cs) ++ ") =>"
+    showName n =
+      case showIdent n of
+        s@(c:_) | isOperChar c -> "(" ++ s ++ ")"
+        s -> s
+
+-- Remove the foralls at the top of a type, also after a context,
+-- and the kinds in the remaining foralls.
+plainType :: EType -> EType
+plainType = noKinds . strip
+  where
+    strip (EForall QImpl _ t) = strip t
+    strip (EForall QExpl _ t) = strip t
+    strip t@(EApp f t') | Just _ <- getImplies t = EApp f (strip t')
+    strip t = t
+    noKinds (EForall q vks t) = EForall q [ IdKind i (EVar dummyIdent) | IdKind i _ <- vks ] (noKinds t)
+    noKinds (EApp f a) = EApp (noKinds f) (noKinds a)
+    noKinds t = t
 
 runMain :: String -> I ()
 runMain line = oneline $ "System.IO.PrintOrRun._withArgs " ++ show (words line) ++ " main"
@@ -441,7 +688,8 @@ complete mdls (tys, vals) (rpre, _post) =
   let pre = reverse $ takeWhile isId rpre
       isId c = isIdentChar c || c == '.'
       allSyms = map unIdent $ stKeysGlbU tys ++ stKeysGlbU vals ++ mdls
-      allStrs = allSyms ++ keywords
+      -- The symbols may have the names used to evaluate an expression, they are not for the user.
+      allStrs = filter (`notElem` [itName, itIOName, itTypeName]) allSyms ++ keywords
       real = notElem '$'
   in  case filter real $ mapMaybe (stripPrefix pre) allStrs of
         []  -> []
@@ -459,8 +707,8 @@ updateTCStateCache (EModule mn es ds) = do
       nImps = length imps
       mdl = EModule mn es imps
   (oNImps, _, _) <- gets isCComp
-  -- Imports can only be added and deleted, so if it's the same
-  -- number of imports as before, then they must be identical.
+  -- Imports are only added, except by commands that set the old number to -1.
+  -- So if it's the same number of imports as before, then they must be identical.
   if nImps == oNImps then
     return ()
    else do
@@ -468,7 +716,7 @@ updateTCStateCache (EModule mn es ds) = do
     flgs <- gets isFlags
     cash <- gets isCache
 --    putStrLnI "*** update tcstate"
-    let mdl' = addPreludeImport mdl
+    let mdl' = addPreludeImport False mdl
     ((_, syms, tcstate), ch) <- liftIO $ runStateIO (compileInteractive flgs mdl') cash
     let idmap = translateMap $ concatMap tBindingsOf $ cachedModules ch
 --    putStrLnI $ "*** update isFast " ++ show nImps
@@ -501,10 +749,22 @@ finds str = do
   (ts, vs) <- gets isSymbols
   let i = mkIdent str
   case stLookup "type" i vs `alt` stLookup "value" i ts of
-    Left s -> putStrLnI s
+    Left s -> do
+      color <- gets isColor
+      putStrLnI $ formatMhsError color s
     Right (Entry (EVar qi) _) | let loc@(SLoc f l _) = slocIdent qi, not (isNoSLoc loc) -> do
       ed <- getEditor
       _ <- liftIO $ system $ printf ed l f
       reload
       return ()
     _ -> putStrLnI "Unknown location"
+
+installPkgCmd :: String -> I ()
+installPkgCmd line = do
+  flags <- gets isFlags
+  cash <- gets isCache
+  mindex <- gets isPkgIndex
+  res <- liftIO $ try $ installInteractive flags (getPkgs cash) mindex line
+  case res of
+    Left (e :: SomeException) -> err e
+    Right mindex' -> modify $ \ is -> is{ isPkgIndex = mindex' }

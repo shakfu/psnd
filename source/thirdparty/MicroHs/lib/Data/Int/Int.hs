@@ -1,4 +1,4 @@
--- Copyright 2023 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module Data.Int.Int(Int, module Data.Int.Int) where
 import qualified Prelude()              -- do not import Prelude
@@ -28,11 +28,14 @@ instance Num Int where
       EQ ->  (0::Int)
       GT ->  (1::Int)
   fromInteger = _integerToInt
+  _fromInt i = i
+  _fromWord = primWordToInt
 
 instance Integral Int where
   quot = primIntQuot
   rem  = primIntRem
   toInteger = _intToInteger
+  _fromIntegral = _fromInt
 
 instance Bounded Int where
   minBound = primWordToInt ((primWordInv (0::Word) `primWordQuot` (2::Word)) `primWordAdd` (1::Word))

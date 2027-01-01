@@ -83,7 +83,8 @@ add_test(
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
 )
 # Runs psnd ~30 times, one of them through the embedded MicroHs runtime. Warm,
-# that is 4-9s across the three CI platforms; against a cold .mhscache the MHS
+# that is 4-9s across the three CI platforms; against a cold MHS cache the MHS
 # case alone compiles the base packages and reaches ~90s. The ceiling covers the
 # cold path, which the 120s default the CI workflows pass would not.
-set_tests_properties(cli_main_dispatch_tests PROPERTIES LABELS "integration" TIMEOUT 300)
+set_tests_properties(cli_main_dispatch_tests PROPERTIES LABELS "integration" TIMEOUT 300
+    ENVIRONMENT "XDG_CACHE_HOME=${CMAKE_BINARY_DIR}/test-cache")

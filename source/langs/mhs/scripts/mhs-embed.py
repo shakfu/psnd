@@ -125,7 +125,7 @@ def sanitize_name(name: str) -> str:
 
 def is_text_file(path: str) -> bool:
     """Check if file is a text file that benefits from dictionary compression."""
-    text_extensions = {'.hs', '.hs-boot', '.c', '.h', '.txt'}
+    text_extensions = {'.hs', '.hs-boot', '.c', '.h', '.S', '.txt'}
     return any(path.endswith(ext) for ext in text_extensions)
 
 
@@ -171,7 +171,7 @@ def collect_runtime_files(runtime_dir: str) -> list[tuple[str, str, bytes]]:
 
     src_parent = runtime_path.parent
 
-    for pattern in ["*.c", "*.h"]:
+    for pattern in ["*.c", "*.h", "*.S"]:
         for c_file in runtime_path.rglob(pattern):
             rel_path = c_file.relative_to(src_parent.parent)
             vfs_path = str(rel_path)

@@ -20,8 +20,10 @@ module MiniPrelude(
   module Data.String,
   module Data.Tuple,
   module Data.Typeable,
+  module Data.Word,
   module System.IO.Base,
   module Text.Show,
+  default Foldable,
   _usingMhs, _wordSize, _isWindows,
   ) where
 import qualified Prelude()
@@ -33,6 +35,7 @@ import Data.Char
 import Data.Enum
 import Data.Eq
 import Data.Either
+import Data.Foldable(Foldable)
 import Data.Function
 import Data.Functor
 import Data.Ord
@@ -52,9 +55,9 @@ import Data.Records
 import Data.String
 import Data.Tuple
 import {-# SOURCE #-} Data.Typeable
+import Data.Word(Word)
 import System.IO.Base(IO, putChar, putStr, putStrLn, print, getLine, getContents, interact,
-                      FilePath, readFile, writeFile, appendFile,
-                      cprint, cuprint)
+                      FilePath, readFile, writeFile, appendFile)
 import Text.Show(Show(..), ShowS, shows, showChar, showString, showParen)
 import Text.Show
 import Primitives(_wordSize, _isWindows)
@@ -62,3 +65,5 @@ import Primitives(_wordSize, _isWindows)
 -- So we can detect mhs vs ghc
 _usingMhs :: Bool
 _usingMhs = True
+
+default Foldable ([])

@@ -12,7 +12,6 @@ import Data.Function
 import Data.Int.Int
 import Data.Integer_Type
 import Data.Integral
-import Data.List
 import Data.Maybe_Type
 import Data.Num
 import Data.Ord
@@ -33,6 +32,8 @@ instance Num Int64 where
       EQ ->  0
       GT ->  1
   fromInteger = _integerToInt64
+  _fromInt = primIntToInt64
+  _fromWord = primWord64ToInt64 . primWordToWord64
 
 instance Integral Int64 where
   quot = primInt64Quot
@@ -93,6 +94,7 @@ instance Bits Int64 where
   bitSizeMaybe _ = Just 64
   bitSize _ = 64
   bit = bitDefault
+  rotate = rotateDefault
   testBit = testBitDefault
   popCount = primInt64Popcount
   zeroBits = 0

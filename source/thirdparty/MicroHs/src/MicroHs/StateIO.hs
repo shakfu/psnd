@@ -1,4 +1,4 @@
--- Copyright 2023 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 {-# OPTIONS_GHC -Wno-unused-imports -Wno-dodgy-imports -Wno-noncanonical-monad-instances #-}
 -- State monad over IO
@@ -10,7 +10,6 @@ module MicroHs.StateIO(
   ) where
 import qualified Prelude(); import MHSPrelude
 import Control.Applicative
-import Control.Exception
 import Control.Monad
 import Data.Functor hiding(unzip)
 

@@ -41,38 +41,40 @@ module Midi (
     midiReadMid,
 ) where
 
+import Control.Exception(AsyncException(UserInterrupt), throwIO)
 import Foreign.C.Types
 import Foreign.C.String
 import Foreign.Ptr
 
--- FFI imports for MIDI functions
-foreign import ccall "midi_ffi.h midi_init" c_midi_init :: IO CInt
-foreign import ccall "midi_ffi.h midi_cleanup" c_midi_cleanup :: IO ()
-foreign import ccall "midi_ffi.h midi_list_ports" c_midi_list_ports :: IO CInt
-foreign import ccall "midi_ffi.h midi_port_name" c_midi_port_name :: CInt -> IO CString
-foreign import ccall "midi_ffi.h midi_open" c_midi_open :: CInt -> IO CInt
-foreign import ccall "midi_ffi.h midi_open_virtual" c_midi_open_virtual :: CString -> IO CInt
-foreign import ccall "midi_ffi.h midi_close" c_midi_close :: IO ()
-foreign import ccall "midi_ffi.h midi_is_open" c_midi_is_open :: IO CInt
-foreign import ccall "midi_ffi.h midi_send" c_midi_send :: CInt -> CInt -> CInt -> IO CInt
-foreign import ccall "midi_ffi.h midi_note_on" c_midi_note_on :: CInt -> CInt -> CInt -> IO CInt
-foreign import ccall "midi_ffi.h midi_note_off" c_midi_note_off :: CInt -> CInt -> IO CInt
-foreign import ccall "midi_ffi.h midi_cc" c_midi_cc :: CInt -> CInt -> CInt -> IO CInt
-foreign import ccall "midi_ffi.h midi_program" c_midi_program :: CInt -> CInt -> IO CInt
-foreign import ccall "midi_ffi.h midi_pitch_bend" c_midi_pitch_bend :: CInt -> CInt -> IO CInt
-foreign import ccall "midi_ffi.h midi_cents_to_bend" c_midi_cents_to_bend :: CInt -> IO CInt
-foreign import ccall "midi_ffi.h midi_sleep" c_midi_sleep :: CInt -> IO ()
-foreign import ccall "midi_ffi.h midi_panic" c_midi_panic :: IO ()
-foreign import ccall "midi_ffi.h midi_seed_random" c_midi_seed_random :: CInt -> IO ()
-foreign import ccall "midi_ffi.h midi_random" c_midi_random :: IO CInt
-foreign import ccall "midi_ffi.h midi_random_range" c_midi_random_range :: CInt -> CInt -> IO CInt
-foreign import ccall "midi_ffi.h midi_record_start" c_midi_record_start :: CInt -> IO CInt
-foreign import ccall "midi_ffi.h midi_record_stop" c_midi_record_stop :: IO CInt
-foreign import ccall "midi_ffi.h midi_save_mid" c_midi_save_mid :: CString -> IO CInt
-foreign import ccall "midi_ffi.h midi_save_hs" c_midi_save_hs :: CString -> IO CInt
-foreign import ccall "midi_ffi.h midi_record_count" c_midi_record_count :: IO CInt
-foreign import ccall "midi_ffi.h midi_record_active" c_midi_record_active :: IO CInt
-foreign import ccall "midi_ffi.h midi_read_mid" c_midi_read_mid :: CString -> IO CInt
+-- FFI imports for MIDI functions. `unsafe` keeps every call on the thread that
+-- runs Haskell: midi_ffi.c has unlocked global state.
+foreign import ccall unsafe "midi_ffi.h mhs_midi_init" c_midi_init :: IO CInt
+foreign import ccall unsafe "midi_ffi.h mhs_midi_cleanup" c_midi_cleanup :: IO ()
+foreign import ccall unsafe "midi_ffi.h midi_list_ports" c_midi_list_ports :: IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_port_name" c_midi_port_name :: CInt -> IO CString
+foreign import ccall unsafe "midi_ffi.h midi_open" c_midi_open :: CInt -> IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_open_virtual" c_midi_open_virtual :: CString -> IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_close" c_midi_close :: IO ()
+foreign import ccall unsafe "midi_ffi.h midi_is_open" c_midi_is_open :: IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_send" c_midi_send :: CInt -> CInt -> CInt -> IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_note_on" c_midi_note_on :: CInt -> CInt -> CInt -> IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_note_off" c_midi_note_off :: CInt -> CInt -> IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_cc" c_midi_cc :: CInt -> CInt -> CInt -> IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_program" c_midi_program :: CInt -> CInt -> IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_pitch_bend" c_midi_pitch_bend :: CInt -> CInt -> IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_cents_to_bend" c_midi_cents_to_bend :: CInt -> IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_sleep" c_midi_sleep :: CInt -> IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_panic" c_midi_panic :: IO ()
+foreign import ccall unsafe "midi_ffi.h midi_seed_random" c_midi_seed_random :: CInt -> IO ()
+foreign import ccall unsafe "midi_ffi.h midi_random" c_midi_random :: IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_random_range" c_midi_random_range :: CInt -> CInt -> IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_record_start" c_midi_record_start :: CInt -> IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_record_stop" c_midi_record_stop :: IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_save_mid" c_midi_save_mid :: CString -> IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_save_hs" c_midi_save_hs :: CString -> IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_record_count" c_midi_record_count :: IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_record_active" c_midi_record_active :: IO CInt
+foreign import ccall unsafe "midi_ffi.h midi_read_mid" c_midi_read_mid :: CString -> IO CInt
 
 -----------------------------------------------------------
 -- MIDI initialization and port management
@@ -167,7 +169,9 @@ midiPitchBend ch val = do
 
 -- | Sleep for milliseconds
 midiSleep :: Int -> IO ()
-midiSleep ms = c_midi_sleep (fromIntegral ms)
+midiSleep ms = do
+    interrupted <- c_midi_sleep (fromIntegral ms)
+    if interrupted /= 0 then throwIO UserInterrupt else return ()
 
 -- | Panic - all notes off
 midiPanic :: IO ()

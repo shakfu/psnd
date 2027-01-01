@@ -1,25 +1,23 @@
-{-# OPTIONS_GHC -Wno-unused-imports #-}
--- Copyright 2023 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module MicroHs.Exp(
   Exp(..),
-  PrimOp,
-  substExp,
+  substExp, substExpMany,
   app2, app3,
   allVarsExp, freeVars,
   lams, apps,
-  mkForExp, getForExp,
+  mkForExp, getForExp, IsJavascript,
+  litPrim,
   ) where
 import qualified Prelude(); import MHSPrelude
 import Data.Char
-import Data.List
+import Data.Maybe(fromMaybe, isJust)
 import MicroHs.Ident
-import MicroHs.Expr(Lit(..), showLit, CType(..))
+import qualified MicroHs.IdentMap as M
+import MicroHs.Expr(Lit(..), PrimOp(..), showLit, CType(..), lPrim)
 import MicroHs.List
-import Text.PrettyPrint.HughesPJLiteClass
-import Debug.Trace
-
-type PrimOp = String
+import Mhs.Text.PrettyPrint.HughesPJLiteClass
+--import Debug.Trace
 
 data Exp
   = Var Ident
@@ -33,6 +31,10 @@ instance NFData Exp where
   rnf (App a b) = rnf a `seq` rnf b
   rnf (Lam a b) = rnf a `seq` rnf b
   rnf (Lit a) = rnf a
+
+-- A primitive that has no constructor of its own.
+litPrim :: String -> Exp
+litPrim = Lit . lPrim
 
 app2 :: Exp -> Exp -> Exp -> Exp
 app2 f a1 a2 = App (App f a1) a2
@@ -56,26 +58,69 @@ ppExp ae =
     Lam i e -> parens $ text "\\" <> ppIdent i <> text "." <+> ppExp e
     Lit l -> text (showLit l)
 
+-- Index of a compiler-generated fresh identifier of the form %<n>; -1 for any
+-- other name.  Using '%' ensures fresh names never collide with user
+-- identifiers.  The name %@(1 + maximum (map substIndex vs)) is distinct from
+-- every name in vs: names %<n> in vs have n <= the maximum, and every other
+-- name differs from the %<n> form.
+substIndex :: Ident -> Int
+substIndex v =
+  case unIdent v of
+    '%' : ds@(_:_) | all isDigit ds -> foldl (\ k c -> 10 * k + ord c - ord '0') 0 ds
+    _ -> -1 :: Int
+
 substExp :: Ident -> Exp -> Exp -> Exp
 substExp si se ae =
-  case ae of
-    Var i -> if i == si then se else ae
-    App f a -> App (substExp si se f) (substExp si se a)
-    Lam i e -> if si == i then
-                 ae
-               else if i `elem` freeVars se then
-                 let
-                   fe = allVarsExp e
-                   ase = allVarsExp se
-                   j = head [ v | n <- enumFrom (0::Int),
-                              let { v = mkIdent ("a" ++ show n) },
-                              v `notElem` ase, v `notElem` fe, v /= si ]
-                 in
-                   --trace ("substExp " ++ show [si, i, j]) $
-                   Lam j (substExp si se (substExp i (Var j) e))
-               else
-                   Lam i (substExp si se e)
-    Lit _ -> ae
+  go ae
+  where
+    -- Computed once and shared by the whole traversal, instead of
+    -- recomputing freeVars se and allVarsExp se at every binder.
+    fvse = freeVars se
+    seIdx = maximum (-1 : map substIndex (si : allVarsExp se))
+    go e =
+      case e of
+        Var i -> if i == si then se else e
+        App f a -> App (go f) (go a)
+        Lam i b -> if si == i then
+                     e
+                   else if i `elem` fvse then
+                     let j = mkIdent ('%' : show (1 + maximum (seIdx : map substIndex (allVarsExp b))))
+                     in
+                       --trace ("substExp " ++ show [si, i, j]) $
+                       Lam j (go (substExp i (Var j) b))
+                   else
+                       Lam i (go b)
+        Lit _ -> e
+
+-- Capture-avoiding simultaneous substitution of many variables.
+-- Traverses the expression once instead of once per variable.
+substExpMany :: M.Map Exp -> Exp -> Exp
+substExpMany mp ae
+  | M.null mp = ae
+  | otherwise = go mp ae
+  where
+    rngVars = M.fromList [ (v, ()) | e <- M.elems mp, v <- freeVars e ]
+    -- Maximum %<n> indices over the substitution domain and the
+    -- free variables of the replacements, computed once.  The
+    -- fresh name at a binder is %@(1 + max of these, the binder,
+    -- and the body), which is distinct from every domain key
+    -- (hence every key of the shrinking m'), every replacement
+    -- variable, and every body variable.
+    rngIdx = maximum (-1 : map substIndex (M.keys rngVars))
+    domIdx = maximum (-1 : map substIndex (M.keys mp))
+    go m e =
+      case e of
+        Var i -> fromMaybe e (M.lookup i m)
+        App f a -> App (go m f) (go m a)
+        Lit _ -> e
+        Lam i b ->
+          let m' = M.delete i m
+          in  if M.null m' then e
+              else if isJust (M.lookup i rngVars) then
+                let j = mkIdent ('%' : show (1 + maximum (rngIdx : domIdx : substIndex i : map substIndex (allVarsExp b))))
+                in  Lam j (go m' (substExp i (Var j) b))
+              else
+                Lam i (go m' b)
 
 -- This naive freeVars seems to be the fastest.
 freeVars :: Exp -> [Ident]
@@ -101,11 +146,14 @@ apps :: Exp -> [Exp] -> Exp
 apps f = foldl App f
 
 -- Encoding for 'foreign export' definitions.
-mkForExp :: Exp -> CType -> Exp
-mkForExp e t = app2 cfe e cty
-  where cty = Lit $ LCType t
-        cfe = Lit $ LPrim "FE"
+type IsJavascript = Bool
 
-getForExp :: Exp -> Maybe (Exp, CType)
-getForExp (App (App (Lit (LPrim "FE")) e) (Lit (LCType t))) = Just (e, t)
+mkForExp :: IsJavascript -> Exp -> CType -> Exp
+mkForExp js e t = app2 cfe e cty
+  where cty = Lit $ LCType t
+        cfe = litPrim $ if js then "FEJS" else "FE"
+
+getForExp :: Exp -> Maybe (IsJavascript, Exp, CType)
+getForExp (App (App (Lit (LPrim (POther "FE"))) e) (Lit (LCType t))) = Just (False, e, t)
+getForExp (App (App (Lit (LPrim (POther "FEJS"))) e) (Lit (LCType t))) = Just (True, e, t)
 getForExp _ = Nothing

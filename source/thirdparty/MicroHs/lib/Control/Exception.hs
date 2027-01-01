@@ -1,4 +1,4 @@
--- Copyright 2023, 2024 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module Control.Exception(
   -- re-exports
@@ -34,12 +34,14 @@ module Control.Exception(
 
   --
   ArithException(..),
+  SerializeException(..),
   SomeAsyncException(..), AsyncException(..),
   asyncExceptionToException,
   asyncExceptionFromException,
   --
   BlockedIndefinitelyOnMVar(..), blockedIndefinitelyOnMVar,
   BlockedIndefinitelyOnSTM(..), blockedIndefinitelyOnSTM,
+  NonTermination(..), nonTermination,
   --
   ErrorCall(..),
   --
@@ -55,7 +57,7 @@ import System.IO.Unsafe
 
 -- This is the function called by the runtime.
 -- It compiles to
---    (U (U (K2 A)))
+--    ((C D_1) (U (K2 A)))
 displaySomeException :: SomeException -> String
 displaySomeException = displayException
 
@@ -98,11 +100,7 @@ mapException f v =
   unsafePerformIO (catch (evaluate v)
                          (throwIO . f))
 
--- Evaluate a when executed, not when evaluated
-evaluate :: a -> IO a
-evaluate a = seq a (return ()) >> return a
-
-try :: forall a e . Exception e => IO a -> IO (Either e a)
+try :: forall e a . Exception e => IO a -> IO (Either e a)
 try ioa = catch (fmap Right ioa) (return . Left)
 
 tryJust :: Exception e => (e -> Maybe b) -> IO a -> IO (Either b a)
@@ -144,12 +142,17 @@ deriving instance Eq   AsyncException
 deriving instance Ord  AsyncException
 deriving instance Eq   MaskingState
 deriving instance Show MaskingState
+deriving instance Eq   SerializeException
+deriving instance Ord  SerializeException
 
 blockedIndefinitelyOnMVar :: SomeException
 blockedIndefinitelyOnMVar = toException BlockedIndefinitelyOnMVar
 
 blockedIndefinitelyOnSTM :: SomeException -- for the RTS
 blockedIndefinitelyOnSTM = toException BlockedIndefinitelyOnSTM
+
+nonTermination :: SomeException
+nonTermination = toException NonTermination
 
 -------------------
 
@@ -169,4 +172,3 @@ instance Exception AssertionFailed
 
 instance Show AssertionFailed where
   showsPrec _ (AssertionFailed err) = showString err
-    

@@ -20,18 +20,18 @@ import System.IO.Unsafe
 
 type PBFILE = Ptr BFILE
 type Transducer = PBFILE -> IO PBFILE
-foreign import ccall "openb_rd_mem"          c_openb_rd_mem          :: CString -> Int -> IO PBFILE
-foreign import ccall "add_lz77_compressor"   c_add_lz77_compressor   :: Transducer
-foreign import ccall "add_lz77_decompressor" c_add_lz77_decompressor :: Transducer
-foreign import ccall "add_rle_compressor"    c_add_rle_compressor    :: Transducer
-foreign import ccall "add_rle_decompressor"  c_add_rle_decompressor  :: Transducer
+foreign import ccall unsafe "openb_rd_mem"          c_openb_rd_mem          :: CString -> Int -> IO PBFILE
+foreign import ccall unsafe "add_lz77_compressor"   c_add_lz77_compressor   :: Transducer
+foreign import ccall unsafe "add_lz77_decompressor" c_add_lz77_decompressor :: Transducer
+foreign import ccall unsafe "add_rle_compressor"    c_add_rle_compressor    :: Transducer
+foreign import ccall unsafe "add_rle_decompressor"  c_add_rle_decompressor  :: Transducer
 
 withGetTransducerBS :: Transducer -> BS.ByteString -> BS.ByteString
 withGetTransducerBS trans bs = unsafePerformIO $ do
   BS.unsafeUseAsCStringLen bs $ \ (ptr, len) -> do
   bf <- c_openb_rd_mem ptr len                 -- open it for reading
   cbf <- trans bf                              -- and add transducer (e.g., decompressor)
-  h <- mkHandle "withGetTransducer" cbf HRead
+  h <- mkHandle "withGetTransducer" cbf (HRead, LineBuffering)
   seq bs (return ())
   BS.hGetContents h
 

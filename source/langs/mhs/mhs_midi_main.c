@@ -102,68 +102,29 @@ static int set_env(const char *name, const char *value) {
 #endif
 }
 
-/* Try to find MHSDIR relative to executable */
-static int find_mhsdir(char *buf, size_t size, const char *exe_dir) {
-    const char *candidates[] = {
-        /* Development: build/mhs-midi -> thirdparty/MicroHs */
-        "../thirdparty/MicroHs",
-        /* Installed: bin/mhs-midi -> share/mhs-midi/MicroHs */
-        "../share/mhs-midi/MicroHs",
-        /* Installed: bin/mhs-midi -> lib/mhs-midi/MicroHs */
-        "../lib/mhs-midi/MicroHs",
-        NULL
-    };
+/* Find the directory that contains `marker`: an installed location relative to
+ * the executable, else the source tree this binary was built from. */
+static int find_dir(char *buf, size_t size, const char *exe_dir,
+                    const char *name, const char *marker, const char *source_dir) {
+    const char *prefixes[] = { "../share/mhs-midi", "../lib/mhs-midi", NULL };
+    char path[PATH_MAX];
 
-    for (int i = 0; candidates[i]; i++) {
-        snprintf(buf, size, "%s/%s", exe_dir, candidates[i]);
-
-        /* Check if lib/Prelude.hs exists */
-        char prelude_path[PATH_MAX];
-        snprintf(prelude_path, sizeof(prelude_path), "%s/lib/Prelude.hs", buf);
-
-        if (file_exists(prelude_path)) {
+    for (int i = 0; exe_dir[0] && prefixes[i]; i++) {
+        snprintf(buf, size, "%s/%s/%s", exe_dir, prefixes[i], name);
+        snprintf(path, sizeof(path), "%s/%s", buf, marker);
+        if (file_exists(path)) {
             char *resolved = resolve_path(buf);
             if (resolved) {
-                strncpy(buf, resolved, size - 1);
-                buf[size - 1] = '\0';
+                snprintf(buf, size, "%s", resolved);
                 free(resolved);
                 return 0;
             }
         }
     }
-    return -1;
-}
 
-/* Try to find MIDI lib directory relative to executable */
-static int find_midi_lib(char *buf, size_t size, const char *exe_dir) {
-    const char *candidates[] = {
-        /* Development: build/mhs-midi -> projects/mhs-midi/lib */
-        "../projects/mhs-midi/lib",
-        /* Installed: bin/mhs-midi -> share/mhs-midi/lib */
-        "../share/mhs-midi/lib",
-        /* Installed: bin/mhs-midi -> lib/mhs-midi/lib */
-        "../lib/mhs-midi/lib",
-        NULL
-    };
-
-    for (int i = 0; candidates[i]; i++) {
-        snprintf(buf, size, "%s/%s", exe_dir, candidates[i]);
-
-        /* Check if Midi.hs exists */
-        char midi_path[PATH_MAX];
-        snprintf(midi_path, sizeof(midi_path), "%s/Midi.hs", buf);
-
-        if (file_exists(midi_path)) {
-            char *resolved = resolve_path(buf);
-            if (resolved) {
-                strncpy(buf, resolved, size - 1);
-                buf[size - 1] = '\0';
-                free(resolved);
-                return 0;
-            }
-        }
-    }
-    return -1;
+    snprintf(buf, size, "%s", source_dir);
+    snprintf(path, sizeof(path), "%s/%s", buf, marker);
+    return file_exists(path) ? 0 : -1;
 }
 
 static void print_usage(const char *prog) {
@@ -201,7 +162,8 @@ int main(int argc, char **argv) {
 
     /* Set MHSDIR if not already set */
     if (!getenv("MHSDIR")) {
-        if (exe_dir[0] && find_mhsdir(mhsdir, sizeof(mhsdir), exe_dir) == 0) {
+        if (find_dir(mhsdir, sizeof(mhsdir), exe_dir, "MicroHs", "lib/Prelude.hs",
+                     MHS_SOURCE_MHSDIR) == 0) {
             set_env("MHSDIR", mhsdir);
         } else {
             fprintf(stderr, "Error: Cannot find MicroHs directory.\n");
@@ -212,7 +174,8 @@ int main(int argc, char **argv) {
 
     /* Find MIDI library path */
     int have_midi_lib = 0;
-    if (exe_dir[0] && find_midi_lib(midi_lib, sizeof(midi_lib), exe_dir) == 0) {
+    if (find_dir(midi_lib, sizeof(midi_lib), exe_dir, "lib", "Midi.hs",
+                 MHS_SOURCE_MIDI_LIB) == 0) {
         have_midi_lib = 1;
         snprintf(include_arg, sizeof(include_arg), "-i%s", midi_lib);
     }

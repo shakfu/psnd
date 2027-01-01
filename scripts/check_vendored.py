@@ -23,13 +23,15 @@ MHS_PATCH_DIR = ROOT / "source/langs/mhs/patches"
 MHS_DIR = "source/thirdparty/MicroHs"
 
 # Upstream tracks these, psnd's build reads none of them, and together they are
-# ~4MB of generated blobs. Left out of the repo deliberately.
+# ~6MB of generated blobs. Left out of the repo deliberately.
 ALLOWED = (
     f"{MHS_DIR}/bin/",
     f"{MHS_DIR}/generated/base.pkg",
+    f"{MHS_DIR}/generated/hmhs.c",
     f"{MHS_DIR}/generated/mhseval.js",
+    f"{MHS_DIR}/libexec/",
     f"{MHS_DIR}/tests/",
-    f"{MHS_DIR}/web-mhs/mhs-embed.js",
+    f"{MHS_DIR}/web-mhs/mhs-embed.",
 )
 
 

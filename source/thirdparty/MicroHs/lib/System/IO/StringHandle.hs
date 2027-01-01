@@ -11,20 +11,21 @@ import Foreign.Storable
 import System.IO
 import System.IO.Internal
 
-foreign import ccall "openb_wr_mem"          c_openb_wr_mem          :: IO (Ptr BFILE)
-foreign import ccall "openb_rd_mem"          c_openb_rd_mem          :: CString -> Int -> IO (Ptr BFILE)
-foreign import ccall "get_mem"               c_get_mem               :: Ptr BFILE -> Ptr CString -> Ptr Int -> IO ()
+foreign import ccall unsafe "openb_wr_mem"          c_openb_wr_mem          :: IO (Ptr BFILE)
+foreign import ccall unsafe "openb_rd_mem"          c_openb_rd_mem          :: CString -> Int -> IO (Ptr BFILE)
+foreign import ccall unsafe "get_mem"               c_get_mem               :: Ptr BFILE -> Ptr CString -> Ptr Int -> IO ()
 
 -- Turn all writes to a Handle into a String.
 -- The action should flush, but not close not the handle.
 handleWriteToString :: (Handle -> IO ()) -> IO String
 handleWriteToString act = do
   bf <- c_openb_wr_mem                         -- create a buffer
-  h <- mkHandle "handleToString" bf HWrite
+  h <- mkHandle "handleToString" bf (HWrite, LineBuffering)
   act h
   with nullPtr $ \ bufp ->
     with 0 $ \ lenp -> do
-      c_get_mem bf bufp lenp                   -- get buffer and length
+      -- get buffer and length; h must be alive here, its finalizer closes bf
+      withHandleAny h $ \ bf' -> c_get_mem bf' bufp lenp
       buf <- peek bufp
       len <- peek lenp
       res <- peekCAStringLen (buf, len)        -- encode as a string
@@ -39,18 +40,19 @@ stringToHandle :: String -> IO Handle
 stringToHandle file = do
   (ptr, len) <- newCAStringLen file            -- make memory buffer
   bf <- c_openb_rd_mem ptr len                 -- open it for reading
-  mkHandle "stringToHandle" bf HRead           -- and make a handle
+  mkHandle "stringToHandle" bf (HRead, LineBuffering)  -- and make a handle
 
 -- Turn all writes to a Handle into a ByteString.
 -- The action should flush, but not close not the handle.
 handleWriteToByteString :: (Handle -> IO ()) -> IO BS.ByteString
 handleWriteToByteString act = do
   bf <- c_openb_wr_mem                         -- create a buffer
-  h <- mkHandle "handleToByteString" bf HWrite
+  h <- mkHandle "handleToByteString" bf (HWrite, LineBuffering)
   act h
   with nullPtr $ \ bufp ->
     with 0 $ \ lenp -> do
-      c_get_mem bf bufp lenp                   -- get buffer and length
+      -- get buffer and length; h must be alive here, its finalizer closes bf
+      withHandleAny h $ \ bf' -> c_get_mem bf' bufp lenp
       buf <- peek bufp
       len <- peek lenp
       res <- BS.primPackCStringLen buf len        -- create the bytestring
@@ -64,5 +66,5 @@ withByteStringHandle bs act = do
   let fp = BS.primBS2FPtr bs
   withForeignPtr fp $ \ p -> do
     bf <- c_openb_rd_mem p (BS.primBSlength bs)
-    h <- mkHandle "withByteStringHandle" bf HRead
+    h <- mkHandle "withByteStringHandle" bf (HRead, LineBuffering)
     act h

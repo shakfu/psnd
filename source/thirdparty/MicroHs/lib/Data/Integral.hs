@@ -1,4 +1,4 @@
--- Copyright 2023 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module Data.Integral(module Data.Integral) where
 import qualified Prelude()              -- do not import Prelude
@@ -26,6 +26,11 @@ class (Real a, Enum a) => Integral a where
   quotRem   :: a -> a -> (a, a)
   divMod    :: a -> a -> (a, a)
   toInteger :: a -> Integer
+  -- Used by fromIntegral to avoid going through Integer.
+  -- Must be the same as fromInteger . toInteger.
+  _fromIntegral :: forall b . Num b => a -> b
+  -- Used by gcd to allow specialization (e.g., mpz_gcd for Integer).
+  _gcd      :: a -> a -> a
 
   n `quot` d       =  q  where (q,r) = quotRem n d
   n `rem` d        =  r  where (q,r) = quotRem n d
@@ -34,10 +39,12 @@ class (Real a, Enum a) => Integral a where
   divMod n d       =  if signum r == negate (signum d) then (q - 1, r + d) else qr
                         where qr@(q,r) = quotRem n d
   quotRem n d      = (quot n d, rem n d)
+  _fromIntegral x  = fromInteger (toInteger x)
+  _gcd x y         =  gcd' (abs x) (abs y)
+                        where gcd' a b = if b == 0 then a else gcd' b (a `rem` b)
 
 gcd :: forall a . (Integral a) => a -> a -> a
-gcd x y = gcd' (abs x) (abs y)
-  where gcd' a b = if b == 0 then a else gcd' b (a `rem` b)
+gcd = _gcd
 
 lcm :: forall a . (Integral a) => a -> a -> a
 lcm x y =
@@ -62,4 +69,4 @@ x0 ^ y0 | y0 < 0    = error "Data.Integral.^: negative exponent"
                 | otherwise = x * pow (x * x) (y `quot` 2)
 
 fromIntegral :: forall a b . (Integral a, Num b) => a -> b
-fromIntegral x = fromInteger (toInteger x)
+fromIntegral = _fromIntegral

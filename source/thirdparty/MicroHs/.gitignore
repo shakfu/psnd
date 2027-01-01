@@ -5,6 +5,7 @@
 *~
 *.comb
 bin/*
+libexec/*
 tests/*.tmp
 tests/*.out
 tests/*.h
@@ -17,9 +18,7 @@ a.out
 dist-newstyle/
 dist/
 .mhsi
-# Interactive.hs: upstream ignores it but tracks it; psnd must vendor it
 .mhscache
-*.js
 *.wasm
 /tags
 .hpc/*
@@ -29,3 +28,12 @@ timing
 mdist/*
 dist-mcabal/
 generated/mhs-stage*.c
+benchmarks/*.exe
+benchmarks/build/
+benchmarks/results/
+!src/runtime/web/*.js
+
+# psnd: large generated files that its build does not read
+/generated/hmhs.c
+/generated/mhseval.js
+/web-mhs/mhs-embed.js

@@ -25,7 +25,8 @@ all: build
 # whatever the previous variant set. Every variant therefore states the full
 # option set explicitly, and switching variants in place is safe.
 PSND_ALL_OPTS = -DBUILD_CSOUND_BACKEND=OFF -DBUILD_FLUID_BACKEND=OFF \
-                -DBUILD_WEB_HOST=OFF -DBUILD_WEBVIEW_HOST=OFF -DBUILD_MINIHOST_BACKEND=OFF
+                -DBUILD_WEB_HOST=OFF -DBUILD_WEBVIEW_HOST=OFF -DBUILD_MINIHOST_BACKEND=OFF \
+                -DENABLE_MHS_INTEGRATION=ON -DMHS_EMBED_MODE=PKG_ZSTD -DMHS_ENABLE_COMPILATION=ON
 # Extra options for any variant, e.g. `make psnd-fluid-csound
 # EXTRA_CMAKE_ARGS=-DBUILD_WEBVIEW_HOST=ON`. Options outside PSND_ALL_OPTS
 # stay in the CMake cache after the variable is dropped.
@@ -143,15 +144,15 @@ psnd-minihost-csound: configure-minihost-csound
 # MHS build variants
 # ============================================================================
 
-# MHS without compilation support (~4.5MB binary, no -o executable output)
+# MHS without compilation support (~8.5MB binary, no -o executable output)
 mhs-small: configure-mhs-small
 	@$(CMAKE) --build $(BUILD_DIR) --config Release
 
-# MHS with source embedding (~17s startup, ~4MB binary with compilation)
+# MHS with source embedding (first run ~9s, then ~0.5s)
 mhs-src: configure-mhs-src
 	@$(CMAKE) --build $(BUILD_DIR) --config Release
 
-# MHS source mode without compilation (smallest MHS binary, ~17s startup)
+# MHS source mode without compilation (smallest MHS binary, first run ~9s)
 mhs-src-small: configure-mhs-src-small
 	@$(CMAKE) --build $(BUILD_DIR) --config Release
 

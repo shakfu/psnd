@@ -1,20 +1,23 @@
--- Copyright 2024,2025 Lennart Augustsson
+-- Copyright 2024-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module Control.Exception.Internal(
   throw, catch,
   mask,
   onException, throwIO, bracket,
+  evaluate,
   Exception(..),
   SomeException(..),
   PatternMatchFail, NoMethodError, RecSelError, RecConError(..),
   patternMatchFail, noMethodError, recSelError, recConError,
   AsyncException(..),
   ArithException(..),
+  SerializeException(..),
   SomeAsyncException(..),
   asyncExceptionToException,
   asyncExceptionFromException,
   BlockedIndefinitelyOnMVar(..),
   BlockedIndefinitelyOnSTM(..),
+  NonTermination(..),
   ErrorCall(ErrorCallWithLocation, ErrorCall),
 
   uninterruptibleMask,
@@ -74,6 +77,9 @@ rtsExn e =
       else if primIntEQ n (5::Int) then SomeException BlockedIndefinitelyOnMVar
       else if primIntEQ n (6::Int) then SomeException BlockedIndefinitelyOnSTM
       else if primIntEQ n (7::Int) then SomeException Overflow
+      else if primIntEQ n (8::Int) then SomeException Serialize
+      else if primIntEQ n (9::Int) then SomeException Deserialize
+      else if primIntEQ n (10::Int) then SomeException NonTermination
       else e
 
 -- Throw an exception when executed, not when evaluated
@@ -93,6 +99,10 @@ bracket before after thing =
     after a `primThen`
     primReturn r
     )))
+
+-- Evaluate a when executed, not when evaluated
+evaluate :: a -> IO a
+evaluate a = primSeq a (primReturn ()) `primThen` primReturn a
 
 ------------------
 
@@ -183,6 +193,15 @@ instance Exception ArithException
 
 -------------------
 
+data SerializeException
+  = Serialize
+  | Deserialize
+  deriving ({-Eq, Ord,-} Show, Typeable)  -- Eq, Ord in Exception module
+
+instance Exception SerializeException
+
+-------------------
+
 data AsyncException
   = StackOverflow
   | HeapOverflow
@@ -255,7 +274,7 @@ mask io =
     MaskedInterruptible   -> io block
     MaskedUninterruptible -> io blockUninterruptible
 
-uninterruptibleMask :: forall a . IO a -> IO a
+uninterruptibleMask_ :: forall a . IO a -> IO a
 uninterruptibleMask_ io = uninterruptibleMask (\ _ -> io)
 
 uninterruptibleMask :: ((forall a. IO a -> IO a) -> IO b) -> IO b
@@ -303,6 +322,16 @@ instance Exception BlockedIndefinitelyOnSTM
 
 instance Show BlockedIndefinitelyOnSTM where
   showsPrec _ BlockedIndefinitelyOnSTM = showString "thread blocked indefinitely in an STM transaction"
+
+--------------------
+
+-- The runtime raises it when evaluating a value needs the value itself.
+data NonTermination = NonTermination
+
+instance Exception NonTermination
+
+instance Show NonTermination where
+  showsPrec _ NonTermination = showString "<<loop>>"
 
 --------------------
 

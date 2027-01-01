@@ -1,16 +1,19 @@
--- Copyright 2024 Lennart Augustsson
+-- Copyright 2024-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module System.IO.Serialize(
   hSerialize, hDeserialize,
   writeSerialized, writeSerializedCompressed,
   readSerialized, readSerializedH, readSerializedBS,
   writeSerializedCompressedBS, writeSerializedBS,
+  hSerializeDescr, hDeserializeDescr,
   ) where
 import qualified Prelude(); import MiniPrelude
 import Primitives(Ptr)
 import Data.ByteString(ByteString)
+import Data.Data(Data)
 import System.IO
 import System.IO.Internal
+import System.IO.Serialize.TypeDescr
 import System.IO.StringHandle(withByteStringHandle, handleWriteToByteString)
 
 primHSerialize   :: forall a . Ptr BFILE -> a -> IO ()
@@ -30,10 +33,10 @@ writeSerialized p s = do
   hSerialize h s
   hClose h
 
-foreign import ccall "add_lz77_compressor"   c_add_lz77_compressor   :: Ptr BFILE -> IO (Ptr BFILE)
-foreign import ccall "add_lz77_decompressor" c_add_lz77_decompressor :: Ptr BFILE -> IO (Ptr BFILE)
-foreign import ccall "add_lzma_compressor"   c_add_lzma_compressor   :: Ptr BFILE -> IO (Ptr BFILE)
-foreign import ccall "add_lzma_decompressor" c_add_lzma_decompressor :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe "add_lz77_compressor"   c_add_lz77_compressor   :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe "add_lz77_decompressor" c_add_lz77_decompressor :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe "add_lzma_compressor"   c_add_lzma_compressor   :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe "add_lzma_decompressor" c_add_lzma_decompressor :: Ptr BFILE -> IO (Ptr BFILE)
 
 writeSerializedCompressed :: forall a . FilePath -> a -> IO ()
 writeSerializedCompressed p s = do
@@ -41,7 +44,7 @@ writeSerializedCompressed p s = do
   hPutChar h 'q'                               -- indicate compressed
   h' <- addTransducer c_add_lzma_compressor h
   hSerialize h' s
-  hFlush h'
+  hClose h'
 
 -- Read compressed or uncompressed
 readSerialized :: FilePath -> IO a
@@ -75,3 +78,21 @@ writeSerializedBS a =
   handleWriteToByteString $ \ h -> do
     hSerialize h a
     hFlush h
+
+descrVersion :: String
+descrVersion = "TD1 "
+
+hSerializeDescr :: forall a . Data a => Handle -> a -> IO ()
+hSerializeDescr h a = do
+  let d = descrVersion ++ show (getTypeDescrMD5 (undefined :: a))
+  hPutStr h d
+  hSerialize h a
+
+hDeserializeDescr :: forall a . Data a => Handle -> IO (Maybe a)
+hDeserializeDescr h = do
+  let d = descrVersion ++ show (getTypeDescrMD5 (undefined :: a))
+  d' <- replicateM (length d) (hGetChar h)
+  if d == d' then
+    Just <$> hDeserialize h
+   else
+    return Nothing

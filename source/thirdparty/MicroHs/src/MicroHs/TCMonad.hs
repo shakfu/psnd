@@ -8,15 +8,16 @@ import Data.Functor.Identity
 import Control.Applicative
 import Control.Monad.Fail
 import Data.Functor
-import Data.List(nub)
+import Data.List(nub, splitAt)
 import MicroHs.Expr
 import MicroHs.Ident
 import qualified MicroHs.IdentMap as M
-import qualified MicroHs.IntMap as IM
+import qualified Mhs.WordMap as WM
 import MicroHs.Names
 import MicroHs.State
 import MicroHs.SymTab
 import System.IO.Unsafe(unsafePerformIO)
+import Mhs.Text.PrettyPrint.HughesPJLiteClass
 import Unsafe.Coerce
 import Debug.Trace
 
@@ -77,6 +78,13 @@ data ValueExport = ValueExport
 instance NFData ValueExport where
   rnf (ValueExport a b) = rnf a `seq` rnf b
 
+instance Pretty ValueExport where
+  pPrintPrec l _ (ValueExport i (Entry e t)) = pPrintPrec l 0 i <+> text "=" <+> pPrintPrec l 0 e <+> text "::" <+> pPrintPrec l 0 t
+
+instance Pretty TypeExport where
+  pPrintPrec l _ (TypeExport i (Entry e t) vs) =
+    pPrintPrec l 0 i <+> text "=" <+> pPrintPrec l 0 e <+> text "::" <+> pPrintPrec l 0 t <+> pPrintPrec l 0 vs
+
 -----------------------------------------------
 -- Tables
 
@@ -116,17 +124,14 @@ instance NFData InstInfo where
 -- This is the dictionary expression, instance variables, instance context,
 -- and instance.
 type InstDictC  = (Expr, [IdKind], [EConstraint], EConstraint, [IFunDep])
--- This is the dictionary expression, instance context, and types.
--- An instance (C T1 ... Tn) has the type list [T1,...,Tn]
--- The types and constraint can be instantiated by providing a starting TRef
-data InstDict   = InstDict Expr (TRef -> ([EConstraint], [EType]))
+-- This is the dictionary expression, the number of quantified type variables
+-- (encoded as EUVar 0, ..., n-1), instance context, and types.
+-- An instance (C T1 ... Tn) has the type list [T1,...,Tn].
+data InstDict   = InstDict Expr TRef [EConstraint] [EType]
+  deriving (Show)
 
 instance NFData InstDict where
-  rnf (InstDict e f) = rnf e `seq` rnf (f 0)
-
-instance Show InstDict where
-  showsPrec p (InstDict e f) =
-    showParen (p > 10) $ showsPrec 11 e . showChar ' ' . showParen True (showString "\\999->" . shows (f 999))
+  rnf (InstDict e n ctx ts) = rnf e `seq` rnf n `seq` rnf ctx `seq` rnf ts
 
 -- All known type equalities, normalized into a substitution.
 type TypeEqTable = [(Ident, EType)]
@@ -147,14 +152,14 @@ instance NFData ClassInfo where
 -- TCState
 data TCState = TC {
   moduleName  :: IdentModule,           -- current module name
-  unique      :: Int,                   -- unique number
+  unique      :: Word,                  -- unique number
   fixTable    :: FixTable,              -- fixities, indexed by QIdent
   typeTable   :: TypeTable,             -- type symbol table
   synTable    :: SynTable,              -- synonyms, indexed by QIdent
   dataTable   :: DataTable,             -- data/newtype definitions
   valueTable  :: ValueTable,            -- value symbol table
   assocTable  :: AssocTable,            -- values associated with a type, indexed by QIdent
-  uvarSubst   :: IM.IntMap EType,       -- mapping from unique id to type
+  uvarSubst   :: WM.WordMap EType,      -- mapping from unique id to type
   tcMode      :: TCMode,                -- pattern, value, or type
   classTable  :: ClassTable,            -- class info, indexed by QIdent
   ctxTables   :: (InstTable,            -- instances
@@ -163,7 +168,8 @@ data TCState = TC {
                   ArgDicts              -- dictionary arguments
                  ),
   constraints :: Constraints,           -- constraints that have to be solved
-  defaults    :: Defaults               -- current defaults
+  defaults    :: Defaults,              -- current defaults
+  importQuals :: [IdentModule]          -- qualifiers of imported names, and the current module
   }
   deriving (Show)
 
@@ -199,7 +205,7 @@ putSynTable senv = modify $ \ ts -> ts{ synTable = senv }
 putDataTable :: DataTable -> T ()
 putDataTable denv = modify $ \ ts -> ts{ dataTable = denv }
 
-putUvarSubst :: IM.IntMap EType -> T ()
+putUvarSubst :: WM.WordMap EType -> T ()
 putUvarSubst sub = modify $ \ ts -> ts{ uvarSubst = sub }
 
 putTCMode :: TCMode -> T ()
@@ -235,7 +241,7 @@ putDefaults :: Defaults -> T ()
 putDefaults ds = modify $ \ ts -> ts{ defaults = ds }
 
 
-type TRef = Int
+type TRef = Word
 
 newUniq :: T TRef
 newUniq = do
@@ -288,9 +294,18 @@ addConstraints :: [EConstraint] -> EType -> EType
 addConstraints []  t = t
 addConstraints cs  t = tupleConstraints cs `tImplies` t
 
+-- Tuples bigger than this are nested (see tupleConstraints).
+maxTuple :: Int
+maxTuple = 62
+
 tupleConstraints :: [EConstraint] -> EConstraint
 tupleConstraints [c] = c
-tupleConstraints cs  = tApps (tupleConstr noSLoc (length cs)) cs
+tupleConstraints cs =
+  case splitAt maxTuple cs of
+    (cs', []) -> tApps (tupleConstr noSLoc (length cs')) cs'
+    -- Constraint tuples bigger than maxTuple are nested; the solver
+    -- flattens nested tuples again (see getSuperClasses).
+    (a, b)    -> tupleConstraints [tupleConstraints a, tupleConstraints b]
 
 -----------------------------------------------
 

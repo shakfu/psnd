@@ -1,4 +1,4 @@
--- Copyright 2023 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 {-# OPTIONS_GHC -Wno-incomplete-uni-patterns -Wno-unused-do-bind #-}
 module MicroHs.Parse(P, pTop, pTopModule, parseDie, parse, pExprTop, keywords, dotDotIdent) where
@@ -7,16 +7,18 @@ import Control.Applicative hiding ((*>), (<*))
 import Control.Monad
 import Control.Monad.Fail
 import Data.Char
+import Data.Either
 import Data.List
 import Data.Maybe
-import Text.ParserComb as P
-import MicroHs.Builtin(builtinMdl)
+import Mhs.Text.ParserComb as P
+import MicroHs.Builtin(builtinMdl, mkBuiltin)
+--import MicroHs.Error(MhsError(MhsSyntaxError))
 import MicroHs.Lex
 import MicroHs.List
 import MicroHs.Expr hiding (getSLoc)
 import qualified MicroHs.Expr as E
 import MicroHs.Ident
-import Text.PrettyPrint.HughesPJLiteClass(prettyShow)
+import Mhs.Text.PrettyPrint.HughesPJLiteClass(prettyShow)
 --import Debug.Trace
 
 -- Hugs can't define the efficient *>
@@ -34,11 +36,11 @@ parseDie :: forall a . -- (Show a) =>
             P a -> FilePath -> String -> a
 parseDie p fn file =
   case parse p fn file of
-    Left msg -> mhsError msg
+    Left err -> throw err
     Right a -> a
 
 parse :: forall a . -- (Show a) =>
-         P a -> FilePath -> String -> Either String a
+         P a -> FilePath -> String -> Either MhsError a
 parse p fn file =
   let { ts = lexTopLS fn file } in
   case runPrsr p ts of
@@ -83,11 +85,19 @@ pModule :: P EModule
 pModule = do
   pKeyword "module"
   mn <- pUQIdentA
-  exps <- (lpar *> sepEndBy pExportItem comma <* rpar)
+  exps <- (lpar *> sepSEBy pExportItem comma <* rpar)
       <|> pure [ExpModule mn]
   pKeyword "where"
   defs <- pBlock pDef
   pure $ EModule mn exps defs
+
+-- Optional leading and trailing
+sepSEBy :: P a -> P b -> P [a]
+sepSEBy p sep = (sep *> sepEndBy1 p sep) <|> sepEndBy p sep
+
+-- Optional leading and trailing, non-empty
+sepSEBy1 :: P a -> P b -> P [a]
+sepSEBy1 p sep = (sep *> sepEndBy1 p sep) <|> sepEndBy1 p sep
 
 pModuleEmpty :: P EModule
 pModuleEmpty = do
@@ -190,14 +200,14 @@ isKeyword s =
                     GT -> s == "instance" || s == "let" || s == "mdo" || s == "module"
             GT -> case compare s "then" of
                     EQ -> True
-                    LT -> s == "of" || s == "pattern"
+                    LT -> s == "of"
                     GT -> s == "type" || s == "where"
 
 keywords :: [String]
 keywords =
   ["_primitive", "case", "class", "data", "default", "deriving", "do", "else", "forall", "foreign", "if",
    "import", "in", "infix", "infixl", "infixr", "instance",
-   "let", "module", "newtype", "of", "pattern", "then", "type", "where"]
+   "let", "module", "newtype", "of", "then", "type", "where"]
 
 pSpec :: Char -> P ()
 pSpec c = void (satisfy (showToken $ TSpec (SLoc "" 0 0) c) is)
@@ -307,6 +317,7 @@ pLit = do
   let
     elit = maybe ELit (flip EQLit) mqual
     is (TString loc s) = Just (elit loc (LStr s))
+    is (TBStr   loc s) = Just (elit loc (LBStr s))
     is (TChar   loc a) = Just (elit loc (LChar a))
     is (TInt    loc i) = Just (elit loc (LInteger i))
     is (TRat    loc d) = Just (elit loc (LRat d))
@@ -350,9 +361,9 @@ pExportItem =
       ExpModule   <$> (pKeyword "module" *> pUQIdent)
   <|> ExpTypeSome <$> pUQIdentSym <*> pParens pConList
   <|> ExpTypeSome <$> pUQIdentSym <*> pure []
-  <|> ExpValue    <$> pLQIdentSym
   <|> ExpValue    <$> (pKeyword "pattern" *> pUQIdentSym)
-  <|> ExpTypeSome <$> (pKeyword "type" *> pLQIdentSymbol) <*> (pParens pConList <|> pure [])
+  <|> ExpValue    <$> pLQIdentSym
+  <|> ExpTypeSome <$> (pKeyword "type" *> (pUQIdentSym <|> pLQIdentSymbol)) <*> (pParens pConList <|> pure [])
   <|> ExpDefault  <$> (pKeyword "default" *> (pUQIdentSym <|> pLQIdentSymbol))
 
 pKeyword :: String -> P ()
@@ -391,52 +402,49 @@ pBraces p =
 
 pBlock :: forall a . P a -> P [a]
 pBlock p = pBraces body
-  where body = sepBy p (some semi) <* optional semi
+  where body = optional semi *> sepBy p (some semi) <* optional semi
 
 
 pDef :: P EDef
 pDef =
-      pBind        -- Fcn, Sign, PatBind, Infix
+      (pKeyword "pattern" *> (mkPattern <$> pPatSyn <|> Sign <$> (sepEndBy1 pUIdentSym comma <* dcolon) <*> pType))
+  <|> pBind        -- Fcn, Sign, PatBind, Infix
   <|> uncurry Data <$> (pKeyword "data"     *> pData) <*> pDerivings
   <|> Newtype      <$> (pKeyword "newtype"  *> pLHS) <*> (equal *> (Constr [] [] <$> pUIdentSym <*> pure False <*> pField)) <*> pDerivings
   <|> Type         <$> (pKeyword "type"     *> pLHS) <*> (equal *> pType)
   <|> Import       <$> (pKeyword "import"   *> pImportSpec)
   <|> ForImp       <$> (pKeyword "foreign"  *> pKeyword "import" *> pCallConv)
-                        <*> (optional pSafety *> optional pString) <*> pLIdent <*> (dcolon *> pType)
+                        <*> (pSafety <|> pure Safe) <*> optional pString <*> pLIdent <*> (dcolon *> pType)
   <|> ForExp       <$> (pKeyword "foreign"  *> pKeyword "export" *> pCallConv)
                         <*> optional pString <*> pFExpr <*> (dcolon *> pType)
   <|> Class        <$> (pKeyword "class"    *> pContext) <*> pLHS <*> pFunDeps     <*> pWhere pClsBind
   <|> Instance <$> (pKeyword "instance" *> pType) <*> pWhere pInstBind <*> (pWhere pInstBind <|> pure [])
-  <|> Default      <$> (pKeyword "default"  *> optional clsSym) <*> pParens (sepBy pType comma)
+  <|> Default      <$> (pKeyword "default"  *> optional clsSym) <*> pParens (sepSEBy pType comma)
   <|> KindSign     <$> (pKeyword "type"     *> pTypeIdentSym) <*> (dcolon *> pKind)
-  <|> mkPattern    <$> (pKeyword "pattern"  *> pPatSyn)
-  <|> Sign         <$> (pKeyword "pattern"  *> sepBy1 pUIdentSym comma <* dcolon) <*> pType
   <|> StandDeriving<$> (pKeyword "deriving" *> pStrat) <*> pure 0 <*> (pKeyword "instance" *> pType)
-  <|> noop         <$  (pKeyword "type"     <* pKeyword "role" <* pTypeIdentSym <*
-                                               some (pKeyword "nominal" <|> pKeyword "phantom" <|> pKeyword "representational"))
+  <|> roleInstance <$> (pKeyword "type"     *> pKeyword "role" *> pTypeIdentSym) <*> some pRole
   where
-    pFunDeps = (bar *> sepBy1 pFunDep comma) <|> pure []
+    pFunDeps = (bar *> sepSEBy1 pFunDep comma) <|> pure []
     pFunDep = (,) <$> some pLIdent <*> (pSRArrow *> some pLIdent)
     pField = guardM pFields ((== 1) . either length length)
 
     clsSym = do s <- pUIdentSym <|> pLIdentSymbol; guard (unIdent s /= "()"); return s
 
     mkPattern (lhs, pat, meqn) = Pattern lhs pat meqn
-    noop = Infix (AssocLeft, 0) []        -- harmless definition
 
     pStrat = (DerVia <$> (pKeyword "via" *> pType)) <|> pSimpleStrat
 
     pFExpr = EVar <$> (pLQIdentSym <|> pUQIdentSym)
 
-    pSafety = pKeyword "unsafe" <|> pKeyword "safe" <|> pKeyword "interruptible"
+    pSafety = (Unsafe <$ pKeyword "unsafe") <|> (Safe <$ pKeyword "safe") <|> (Interruptible <$ pKeyword "interruptible")
 
 pCallConv :: P CallConv
 pCallConv = (Cccall <$ pKeyword "ccall") <|> (Ccapi <$ pKeyword "capi") <|> (Cjavascript <$ pKeyword "javascript")
 
 pPatSyn :: P (LHS, EPat, Maybe [Eqn])
 pPatSyn = do
-  lhs@(i, vs) <- pLHS
-  ( do equal;
+  lhs@(i, vs) <- pPatSynLHS
+  ( do equal
        p <- pPat
        guard (isExp p)
        let eqn = eEqn (map (EVar . idKindIdent) vs) p
@@ -447,6 +455,11 @@ pPatSyn = do
        meqns <- optional (pKeyword "where" *> pBraces (pEqnsU i))
        pure (lhs, p, fmap snd meqns)
    )
+
+pPatSynLHS :: P LHS
+pPatSynLHS =
+      (,)                       <$> pUIdentSym <*> many pIdKind
+  <|> (\ a c b -> (c, [a, b]))  <$> pIdKind <*> pUSymOper <*> pIdKind
 
 dcolon :: P ()
 dcolon = pSymbol "::" <|> pSymbol "\x2237"
@@ -459,6 +472,9 @@ isExp (ETuple es) = all isExp es
 isExp (EApp e1 e2) = isExp e1 && isExp e2
 isExp (ELit _ _) = True
 isExp (EParen e) = isExp e
+isExp (ESign e _) = isExp e
+isExp (EOper e ies) = isExp e && all (isExp . snd) ies
+isExp (ENegApp (ELit _ _)) = True
 isExp _ = False
 
 pData :: P (LHS, [Constr])
@@ -516,7 +532,7 @@ pDeriving :: P Deriving
 pDeriving = pKeyword "deriving" *> (    (flip Deriving <$> pDer <*> pVia)
                                     <|> (Deriving <$> pSimpleStrat <*> pDer) )
   where pDer = map ((,) 0) <$>
-                   (    pParens (sepBy pType comma)
+                   (    pParens (sepSEBy pType comma)
                     <|> ((:[]) <$> pAType) )
         pVia = DerVia <$> (pKeyword "via" *> pType)
 
@@ -525,6 +541,34 @@ pSimpleStrat = (DerStock <$ pKeyword "stock") <|> (DerNewtype <$ pKeyword "newty
            <|> (DerAnyClass <$ pKeyword "anyclass") <|> pure DerNone
 
 -- List has 0 or 1 elements
+data Role = RNominal | RRepresentational | RPhantom
+
+pRole :: P Role
+pRole = (RNominal <$ pKeyword "nominal") <|> (RRepresentational <$ pKeyword "representational") <|> (RPhantom <$ pKeyword "phantom")
+
+-- A role annotation 'type role T r1 ... rn' is turned into an instance
+--   instance (c1, ..., cn) => Coercible (T a1 ... an) (T b1 ... bn)
+-- where ci is 'ai ~ bi' for nominal, 'Coercible ai bi' for representational,
+-- and absent for phantom.
+roleInstance :: Ident -> [Role] -> EDef
+roleInstance t rs =
+  let loc = E.getSLoc t
+      vars c = [ EVar (mkIdentSLoc loc (c : show i)) | i <- [1 .. length rs] ]
+      as = vars 'a'
+      bs = vars 'b'
+      coercible = eAppI2 (mkBuiltin loc "Coercible")
+      ctx = [ c | (r, a, b) <- zip3 rs as bs, c <- role r a b ]
+      role RNominal a b = [eAppI2 (mkIdentSLoc loc "~") a b]
+      role RRepresentational a b = [coercible a b]
+      role RPhantom _ _ = []
+      hd = coercible (eApps (EVar t) as) (eApps (EVar t) bs)
+      implies c = eAppI2 (mkIdentSLoc loc "=>") c hd
+      inst = case ctx of
+               []  -> hd
+               [c] -> implies c
+               _   -> implies (ETuple ctx)
+  in  Instance inst [] []
+
 pContext :: P [EConstraint]
 pContext = (pCtx <* pDRArrow) <|> pure []
   where
@@ -545,7 +589,7 @@ pConstr = ((\ vs ct t1 c t2 -> Constr vs ct c True (Left [t1, t2])) <$> pForall 
 
 
 pFields :: P (Either [SType] [(Ident, SType)])
-pFields = Right <$> (pSpec '{' *> (concatMap flat <$> sepBy ((,) <$> (sepBy1 pLIdentSym comma <* dcolon) <*> pSType) comma <* pSpec '}'))
+pFields = Right <$> (pSpec '{' *> (concatMap flat <$> sepSEBy ((,) <$> (sepEndBy1 pLIdentSym comma <* dcolon) <*> pSType) comma <* pSpec '}'))
       <|> Left  <$> many pSAType
   where flat (is, t) = [ (i, t) | i <- is ]
 
@@ -580,20 +624,22 @@ pImportSpec =
             <|> ((\ a b -> (b,a)) <$> pUQIdentA <*> (pQualified <|> pure False))
     imp a (b, c) = ImportSpec a b c
   in  imp <$> pSource <*> pQId <*> optional (pKeyword "as" *> pUQIdent) <*>
-              optional ((,) <$> ((True <$ pKeyword "hiding") <|> pure False) <*> pParens (sepEndBy pImportItem comma))
+              optional ((,) <$> ((True <$ pKeyword "hiding") <|> pure False) <*> pParens (sepSEBy pImportItem comma))
 
 pImportItem :: P ImportItem
 pImportItem =
       impType     <$> pUQIdentSym <*> pParens pConList
-  <|> ImpTypeSome <$> pUQIdentSym <*> pure []
-  <|> ImpValue    <$> pLQIdentSym
+  -- A bare uppercase name is ImpTypeAbs, distinct from `C()`/`type C`
+  -- (ImpTypeSome), so hiding it can also hide a data constructor.
+  <|> ImpTypeAbs  <$> pUQIdentSym
   <|> ImpValue    <$> (pKeyword "pattern" *> pUQIdentSym)
-  <|> impType     <$> (pKeyword "type" *> pLQIdentSymbol) <*> (pParens pConList <|> pure [])
+  <|> ImpValue    <$> pLQIdentSym
+  <|> impType     <$> (pKeyword "type" *> (pUQIdentSym <|> pLQIdentSymbol)) <*> (pParens pConList <|> pure [])
   where impType i [d] | d == dotDotIdent = ImpTypeAll  i
         impType i is                     = ImpTypeSome i is
 
 pConList :: P [Ident]
-pConList = sepBy (pDotDot <|> pQIdent <|> pUIdentSpecial <|> pParens pSymOper) comma
+pConList = sepSEBy (pDotDot <|> pQIdent <|> pUIdentSpecial <|> pParens pSymOper) comma
   where pDotDot = dotDotIdent <$ pSymbol ".."
 
 dotDotIdent :: Ident
@@ -671,7 +717,7 @@ pAPat =
          i <- pLIdentSym
          (pSpec '@' *> (EAt i <$> pAPat)) <|> pure (EVar i)
       )
-  <|> (evar <$> pUQIdentSym <*> optional pUpdate)
+  <|> (evar <$> pUQIdentSym <*> optional (pRecFields pPatV))
   <|> pLit
   <|> (lpar *> (eTuple <$> sepBy pPatV comma <* rpar))
   <|> (lbra *> (EListish . LList <$> sepBy1 pPat comma <* rbra))
@@ -732,7 +778,7 @@ pEqns = pEqns' pLIdentSym pLOper (\ _ _ -> True)
 pEqnsU :: Ident -> P (Ident, [Eqn])
 pEqnsU i = pEqns' pUIdentSym pUOper (\ n _ -> i == n)
 
--- pEqns' is used to parse oridinary function definitions as well
+-- pEqns' is used to parse ordinary function definitions as well
 -- as the 'constructor' of pattern synonyms, which has an upper case identifier.
 pEqns' :: P Ident -> P Ident -> (Ident -> Int -> Bool) -> P (Ident, [Eqn])
 pEqns' ident oper test = do
@@ -742,7 +788,10 @@ pEqns' ident oper test = do
       -- don't collect equations when of the form 'i = e'
       pure (name, [eqn])
     _ -> do
-      neqns <- many (semi *> pEqn ident oper (\ n l -> n == name && l == length ps))
+      -- A `;` before a newline yields both an explicit and a synthetic
+      -- `;`, so allow several here (e.g. `f x = 1; f y = 2` on one line
+      -- followed by a newline).
+      neqns <- many (some semi *> pEqn ident oper (\ n l -> n == name && l == length ps))
       pure (name, eqn : map snd neqns)
 
 pEqn :: P Ident -> P Ident -> (Ident -> Int -> Bool) -> P (Ident, Eqn)
@@ -754,13 +803,11 @@ pEqn ident oper test = do
 
 pEqnLHS :: P Ident -> P Ident -> P (Ident, [EPat])
 pEqnLHS ident oper =
-  pOpLHS
+  ((\ p1 i p2 -> (i, [p1,p2])) <$> pPatApp <*> oper <*> pPatApp)
   <|>
   ((,) <$> ident <*> many pAPat)
   <|>
-  ((\ (i, ps1) ps2 -> (i, ps1 ++ ps2)) <$> pParens pOpLHS <*> many pAPat)
-  where
-    pOpLHS = (\ p1 i p2 -> (i, [p1,p2])) <$> pPatApp <*> oper <*> pPatApp
+  ((\ (i, ps1) ps2 -> (i, ps1 ++ ps2)) <$> pParens (pEqnLHS ident oper) <*> many pAPat)
 
 pAlts :: P () -> P EAlts
 pAlts sep = do
@@ -774,7 +821,7 @@ pAltsL sep =
   <|> ((\ e -> [([], e)]) <$> (sep *> pExpr))
 
 pAlt :: P () -> P EAlt
-pAlt sep = (,) <$> (bar *> sepBy1 pStmt comma) <*> (sep *> pExpr)
+pAlt sep = (,) <$> (bar *> sepSEBy1 pStmt comma) <*> (sep *> pExpr)
 
 pWhere :: P EBind -> P [EBind]
 pWhere pb =
@@ -866,22 +913,28 @@ pOperComma = pOper <|> pComma
 pOperCommaNoMinus :: P Ident
 pOperCommaNoMinus = guardM pOperComma (/= mkIdent "-")
 
--- XXX combine pUpdate and pSelects
+-- Updates and selections can be mixed, as in GHC: e.a{x = 1}.b
+-- A run of selections becomes one ESelect.
 pAExpr :: P Expr
 pAExpr = do
   ee <- pAExpr'
-  us <- many pUpdate
-  ss <- many pSelect
-  let sel e | null ss = e
-            | otherwise = EApp (ESelect ss) e
-  pure $ sel (foldl EUpdate ee us)
+  ps <- many (Left <$> pUpdate <|> Right <$> pSelect)
+  let post e [] = e
+      post e (Left us : r) = post (EUpdate e us) r
+      post e r = let (ss, r') = span isRight r
+                 in  post (EApp (ESelect (rights ss)) e) r'
+  pure $ post ee ps
 
 pUpdate :: P [EField]
-pUpdate = pSpec '{' *> sepBy pEField comma <* pSpec '}'
+pUpdate = pRecFields pExpr
+
+-- The {...} part of a record expression or pattern, given the parser for the field values.
+pRecFields :: P Expr -> P [EField]
+pRecFields pVal = pSpec '{' *> sepSEBy pEField comma <* pSpec '}'
   where
     pEField = do
       fs <- (:) . unQualIdent <$> pLQIdentSym <*> many pSelect
-      EField fs <$> (equal *> pExpr) <|> pure (EFieldPun fs)
+      EField fs <$> (equal *> pVal) <|> pure (EFieldPun fs)
      <|>
       (EFieldWild <$ pSymbol "..")
 
@@ -898,7 +951,7 @@ pAExpr' =
   <|> (lpar *> (ESectL <$> pExprOp) <*> (pOperComma <* rpar))
   <|> (lpar *> (ESectR <$> pOperCommaNoMinus) <*> (pExprOp <* rpar))
   <|> (lpar *> (ESelect <$> some pSelect <* rpar))
-  <|> (pKeyword "_primitive" *> (ELit noSLoc . LPrim <$> pString))
+  <|> (pKeyword "_primitive" *> (ELit noSLoc . LPrim . mkPrimOp <$> pString))
   <|> (pSpec '@' *> (ETypeArg <$> pAType))
   <|> (pSpec 'L' *> (uTuple <$> sepBy pExpr comma <* pSpec 'R'))
   <|> pUSummand pExpr
@@ -911,15 +964,17 @@ pListish = do
   let
     pMore = do
       e2 <- pExpr
-      ((\ es -> LList (e1:e2:es)) <$> some (comma *> pExpr))
+      ((\ es -> LList (e1:e2:es)) <$> (some (comma *> pExpr) <* optional comma) )
        <|> (LFromThenTo e1 e2 <$> (pSymbol ".." *> pExpr))
        <|> (LFromThen e1 e2 <$ pSymbol "..")
-       <|> pure (LList [e1,e2])
-  (comma *> pMore)
-   <|> (LCompr e1 <$> (bar *> sepBy1 pStmt comma))
+       <|> (LList [e1,e2] <$ optional comma)     -- [e1, e2,]
+  (comma *> (pMore <|> pure (LList [e1])))        -- [e1,]
+   <|> (LCompr e1 <$> (bar *> sepSEBy1 pStmt comma))
    <|> (LFromTo e1 <$> (pSymbol ".." *> pExpr))
    <|> (LFrom e1 <$ pSymbol "..")
    <|> pure (LList [e1])
+ <|>  -- List with initial comma
+   (comma *> (LList <$> sepEndBy1 pExpr comma))
 
 pExprOp :: P Expr
 pExprOp = pOperators pOper pExprArgNeg
@@ -953,13 +1008,19 @@ pBind =
 pBind' :: P EBind
 pBind' =
       uncurry Fcn <$> pEqns
-  <|> Sign        <$> (sepBy1 pLIdentSym comma <* dcolon) <*> pType
-  <|> Infix       <$> ((,) <$> pAssoc <*> pPrec) <*> sepBy1 pTypeOper comma
+  <|> Sign        <$> (sepEndBy1 pLIdentSym comma <* dcolon) <*> (pType <* notEqual)
+  <|> Infix       <$> ((,) <$> pAssoc <*> pPrec) <*> sepEndBy1 pTypeOper comma
   where
     pAssoc = (AssocLeft <$ pKeyword "infixl") <|> (AssocRight <$ pKeyword "infixr") <|> (AssocNone <$ pKeyword "infix")
     dig (TInt _ ii) | 0 <= i && i <= 9 = Just i  where i = fromInteger ii
     dig _ = Nothing
     pPrec = satisfyM "digit" dig <|> pure 9
+    notEqual :: P ()
+    notEqual = do
+      t <- nextToken
+      case t of
+        TSpec _ '=' -> Control.Monad.Fail.fail "notEqual"
+        _           -> return ()
 
 -- Bindings allowed in a class definition
 pClsBind :: P EBind
@@ -971,7 +1032,7 @@ pClsBind =
 pInstBind :: P EBind
 pInstBind =
       uncurry Fcn <$> pEqns
-  <|> Sign        <$> (sepBy1 pLIdentSym comma <* dcolon) <*> pType
+  <|> Sign        <$> (sepEndBy1 pLIdentSym comma <* dcolon) <*> pType
 
 -------------
 
@@ -1013,11 +1074,6 @@ qualName loc qs s = mkIdentSLoc loc (intercalate "." (qs ++ [s]))
 
 -------------
 
-formatFailed :: LastFail Token -> String
+formatFailed :: LastFail Token -> MhsError
 formatFailed (LastFail _ ts msgs) =
-  let
-    sloc = tokensLoc ts
-  in
-    showSLoc sloc ++ ":\n"
-      ++ "  found:    " ++ head (map showToken ts ++ ["EOF"]) ++ "\n"
-      ++ "  expected: " ++ unwords (nub msgs)
+  MhsSyntaxError (tokensLoc ts) (head (map showToken ts ++ ["EOF"])) (unwords (nub msgs))

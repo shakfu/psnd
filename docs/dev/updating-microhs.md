@@ -1,5 +1,107 @@
 # Updating Vendored MicroHs
 
+## 0.16.5.0 -> 0.18.8.0 (2026-12-30)
+
+904 upstream commits, Path A again. Changes psnd needed:
+
+- **FFI wrappers take an engine.** `from_t f(int s)` is now `from_t f(struct engine *eng, int s)`, and every `mhs_to_*` / `mhs_from_*` takes `eng` first.
+
+- **`eval.c` needs `eval_asm.S`.** Every target that compiles one compiles the other, and `mhs-embed` embeds `*.S` for the `-o` path. ASAN builds define `WANT_ASM=0` for the `.S` file; `eval.c` detects the sanitizer itself.
+
+- **`music` is built with `-pbase`.** Without it, `mhs -P` compiles base from source into `music-0.1.0.pkg`, and 0.18 rejects the second copy: `Duplicate instance`. The package went from 572KB to 28KB.
+
+- **Imports in `Midi.hs` are `unsafe`.** An import with no annotation is now `safe` and can run on another OS thread in a compiled program. `midi_ffi.c` has unlocked global state.
+
+- **`mhs_fetch_url` is in psnd's FFI table.** The compiler has an import of its own now, and `mhs-patch-xffi.py` removes the table that lists it.
+
+- **The prompt is `mhs> `**, and `mhs| ` inside `:{ :}`. It was `> `. `repl.c` strips both.
+
+- **Paths moved.** `cpphs` is in `libexec/`, and compiling the compiler needs `-ilib/libmhs`.
+
+After pulling this change into an existing checkout, delete `source/thirdparty/MicroHs/bin/`. CMake builds the compiler only when `bin/mhs` is absent, so an old one stays in use.
+
+An embedded header does not depend on the `.pkg` files. After changing how a package is built, delete `mhs_embedded_*.h` from the build tree.
+
+`psnd mhs -r Smoke.hs`, Apple Silicon:
+
+| | 0.16.5.0 | 0.18.8.0 |
+|-|-|-|
+| cold cache | 5.48s | 2.27s |
+| warm cache | 0.44s | 0.36s |
+| `psnd` binary | 8.3MB | 9.3MB |
+
+### Parts the build does not use
+
+psnd builds and passes its tests without these: 864 of 1337 files, 2.3MB of 7.0MB. Drop them again on the next bump:
+
+- `doc/`, `tests/`, `benchmarks/`, `Tools/`, `web-mhs/`, `hugs/`, `ghc/`, `unicode/`, `boards/`, `.github/`, `.agents/`, `src/LSP/`
+
+- `generated/`: everything except `mhs.c`, `cpphs.c` and `mcabal.c`
+
+- `cpphssrc/malcolm-wallace-universe/hscolour-1.24.4/`
+
+- In the top directory: release notes, `Makefile.*`, `Example.hs` and CI or site files
+
+Keep the rest of `cpphssrc/`: it is the GPL/LGPL source of `generated/cpphs.c`, which the library build runs.
+
+### `--embed-packages`: evaluated, not adopted
+
+Upstream can build packages into the compiler: `mhs ... MicroHs.Main --embed-packages base:music`. Measured on a prototype built from the patched sources with no VFS, `psnd mhs -r Smoke.hs`, Apple Silicon:
+
+| | first run | later runs | writes `.mhscache` |
+|-|-|-|-|
+| psnd at the time | 2.06s | 0.34s | yes |
+| `--embed-packages` | 0.33s | 0.33s | no |
+| psnd without `-C` / `-CR` | 0.35s | 0.35s | no |
+
+- **The speed comes from having no cache.** For a small program in package mode, loading the packages takes as long as reading the cache.
+
+- **It breaks MIDI in `-o` programs.** `makeFFI` omits the C wrappers of every embedded module (`src/MicroHs/FFI.hs`, `exclude`), so the program stops with `FFI unknown`. psnd would have to carry a patch.
+
+- **The VFS stays.** `-o` still needs the runtime sources, `mhs.conf`, `midi_ffi.h` and three static libraries on disk.
+
+- **It would replace** the package half of the VFS and, for the interpreter, `midi_ffi_wrappers.c`: upstream generates that table.
+
+Reconsider if upstream fixes the `-o` case, or if psnd drops `-o`.
+
+### The cache follows edits
+
+psnd used to save `.mhscache` on the first run in a directory and only read it after that. `patches/0002-refresh-cache-on-change.diff` saves it whenever a module changed. Generated programs, about 120 lines per module, package mode, seconds:
+
+| modules | first run | unchanged | first run after editing the lowest module | later runs after it | no cache |
+|-|-|-|-|-|-|
+| 1, before | 2.18 | 0.35 | 0.49 | 0.49 | 0.45 |
+| 1, now | 0.68 | 0.36 | 0.71 | 0.36 | 0.46 |
+| 5, before | 2.61 | 0.38 | 0.97 | 0.97 | 0.89 |
+| 5, now | 1.09 | 0.38 | 1.20 | 0.39 | 0.89 |
+| 20, before | 4.29 | 0.49 | 2.74 | 2.74 | 2.44 |
+| 20, now | 2.69 | 0.49 | 3.07 | 0.49 | 2.45 |
+
+The "now" rows were measured before the cache was compressed with LZ77, which adds about 0.1s to a save.
+
+- **LZ77, not LZMA.** LZMA made each save cost about 1.7s, on every edit. On a 12MB cache, outside psnd:
+
+  | | size | write | read |
+  |-|-|-|-|
+  | LZ77 (in MicroHs) | 2.0MB | 0.11s | 0.01s |
+  | zstd -1 | 1.5MB | 0.03s | 0.02s |
+  | lz4 -1 | 2.5MB | 0.01s | 0.01s |
+  | xz -6 | 0.9MB | 2.26s | 0.06s |
+
+  zstd would add its compressor to the binary to save 0.08s.
+
+- **One file per program, in the user cache folder** (`mhs_cache.c`). Instances are global, so modules of another program can clash with the current one, and loading drops what the current program does not import. In one shared file, switching programs would recompile each time. The key is the psnd binary's size and time, the working directory, the source path and the compiler flags. `-o`, `-r`, `-e` and arguments after `--` are left out.
+
+- **Source mode shares one file** for all programs with the same flags. There the cache is mostly libraries, which take 9s to compile and are kept when the program changes.
+
+- **A `-C` flag from the user** turns this off: mhs then reads and writes what the flag says.
+
+- **Turning the cache off** was the alternative. It is as fast for one module and 5 times slower for 20.
+
+Everything below describes the earlier bump.
+
+## 0.15.0.0 -> 0.16.5.0
+
 Status: **done**. The bump to `v0.16.5.0` landed 2026-09-20. Sections below that read as forecasts were written 2026-09-01 against psnd `30a3a47`; where the forecast was wrong, the correction is marked.
 
 ## Outcome

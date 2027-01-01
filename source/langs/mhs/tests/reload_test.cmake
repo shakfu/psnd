@@ -1,9 +1,8 @@
 # Regression test: an edited module must run its new code.
 #
-# MicroHs keys a cached module by the identifier the command line gave it, so a
-# file passed by path is cached as "Reload.hs" while the cache validator looks
-# for the declared name "Reload" and checks nothing. psnd therefore passes the
-# module name and -i for its directory; this test fails if that stops happening.
+# Before 0.17, MicroHs cached a file passed by path as "Reload.hs" but validated
+# the declared name "Reload", so it missed edits. psnd passes the module name and
+# -i for its directory, which every version validates.
 #
 # Invoked by CTest with -DPSND=<binary> -DWORK_DIR=<dir>.
 
@@ -11,8 +10,6 @@ if(NOT PSND OR NOT WORK_DIR)
     message(FATAL_ERROR "reload_test.cmake requires -DPSND and -DWORK_DIR")
 endif()
 
-# A directory of its own: the .mhscache it fills must not be the one the other
-# MHS tests share.
 file(REMOVE_RECURSE ${WORK_DIR})
 file(MAKE_DIRECTORY ${WORK_DIR})
 

@@ -1,0 +1,188 @@
+Save the compile cache when a module changed, and only then
+
+With -C, mhs writes the whole cache on every run, LZMA-compressed, even when
+nothing changed. This saves it only when a module or package was added, compresses
+it with LZ77, and renames it into place. A failed save is no longer an error.
+
+It also drops cached modules that the program being compiled does not use.
+Instances are global, so a cached A.hs with `instance Num (a -> b)` made an
+unrelated B.hs with the same instance fail:
+
+  ./B.hs:5:24: error: Duplicate instance Data.Num.Num ... at ./A.hs:5:24
+
+Library modules, those under MHSDIR, are kept. So the cache holds the
+libraries plus the last program compiled.
+
+--- a/src/MicroHs/Compile.hs
++++ b/src/MicroHs/Compile.hs
+@@ -85,9 +85,10 @@
+   execStateIO (do mapM_ (loadEmbedPkg flags) Embed.packages
+                   loadDependencies flags) ach
+ 
+-getCached :: Flags -> IO Cache
+-getCached flags | not (readCache flags) = return emptyCache
+-getCached flags = do
++-- Get the saved cache, for compiling the given modules.
++getCached :: Flags -> [IdentModule] -> IO Cache
++getCached flags _ | not (readCache flags) = return emptyCache
++getCached flags mns = do
+   mcash <- loadCached mhsVersion (cacheName flags)
+   case mcash of
+     NoCacheFile ->
+@@ -99,14 +100,20 @@
+     LoadedCache cash -> do
+       when (loading flags || verbosityGT flags 0) $
+         putStrLn $ "Loading saved cache " ++ show (cacheName flags)
+-      validateCache flags cash
++      pruneCache flags mns =<< validateCache flags cash
+ 
+-maybeSaveCache :: Flags -> Cache -> IO ()
+-maybeSaveCache flags cash =
+-  when (writeCache flags) $ do
++-- Save the cache, unless nothing has been added to the one we started with.
++-- A changed module has been removed from that one, so it counts as added.
++maybeSaveCache :: Flags -> Cache -> Cache -> IO ()
++maybeSaveCache flags old cash =
++  when (writeCache flags && size old /= size cash) $ do
+     when (verbosityGT flags 0) $
+       putStrLn $ "Saving cache " ++ show (cacheName flags)
+-    saveCache mhsVersion (cacheName flags) cash
++    -- The cache only saves time, so failing to write it is not an error.
++    catch (saveCache mhsVersion (cacheName flags) cash) $ \ (e :: SomeException) ->
++      when (verbosityGT flags 0) $
++        putStrLn $ "Cannot save cache: " ++ show e
++  where size c = (length (cachedNonPkgModuleNames c), length (getPkgs c))
+ 
+ -- Load the real modules for imported boot modules.
+ -- Doing so can result in more boot imports, so we recurse.
+@@ -361,6 +368,38 @@
+                 -- bad checksum, invalidate module
+                 invalidate mn
+ 
++-- Remove cached modules that the given modules do not use.  Instances are global,
++-- so those of another program could clash with the ones being compiled.
++-- Library modules are kept, since they are slow to compile.
++pruneCache :: Flags -> [IdentModule] -> Cache -> IO Cache
++pruneCache flags mns cash
++  | null users = return cash
++  | otherwise = do
++      used <- reach M.empty mns
++      return $ foldr deleteFromCache cash [ m | m <- users, isNothing (M.lookup m used) ]
++  where
++    deps = M.fromList (getImportDeps cash)
++    users = filter (not . isLib) (cachedNonPkgModuleNames cash)
++    isLib m = mhsdir flags `isPrefixOf` slocFile (slocIdent m)
++    reach :: M.Map () -> [IdentModule] -> IO (M.Map ())
++    reach used [] = return used
++    reach used (m:ms)
++      | isJust (M.lookup m used) = reach used ms
++      | otherwise = do
++          is <- case M.lookup m deps of
++                  Just is -> return is
++                  Nothing | isJust (lookupCache m cash) -> return []   -- from a package
++                          | otherwise -> sourceImports m
++          reach (M.insert m () used) (is ++ ms)
++    -- New or changed module, so get the imports from the source.
++    sourceImports m = do
++      mres <- readModulePath flags "hs" m
++      case mres of
++        Nothing -> return []
++        Just (fn, file) ->
++          case parseDie pTop fn file of
++            EModule mn _ ds -> return $ mn : [ i | Import (ImportSpec _ _ i _ _) <- ds ]
++
+ -- Take a graph in adjencency list form and reverse all the arrow.
+ -- Used to invert the import graph.
+ invertGraph :: [(IdentModule, [IdentModule])] -> M.Map [IdentModule]
+--- a/src/MicroHs/CompileCache.hs
++++ b/src/MicroHs/CompileCache.hs
+@@ -16,9 +16,14 @@
+ import qualified MicroHs.IdentMap as M
+ import MicroHs.Package
+ import MicroHs.TypeCheck(TModule(..), GlobTables, emptyGlobTables, mergeGlobTables, deleteModuleGlobTables, isInstId)
++import System.Directory(renameFile)
++import System.FilePath(takeDirectory, takeFileName)
+ import System.IO
+ import System.IO.Serialize
++import System.IO.StringHandle(handleWriteToByteString, withByteStringHandle)
+ import System.IO.MD5(MD5CheckSum)
++import System.IO.TimeMilli
++import System.IO.Transducers(addLZ77)
+ 
+ type CModule = (TModule [LDef], [IdentModule], MD5CheckSum)
+ 
+@@ -154,7 +159,7 @@
+ -- must not be read.
+ -- Change cacheFormat when the layout of the cache changes.
+ cacheFormat :: Int
+-cacheFormat = 4
++cacheFormat = 5
+ 
+ -- The first line of the cache file, for a compiler version.
+ cacheHeader :: String -> BS.ByteString
+@@ -162,11 +167,18 @@
+ 
+ saveCache :: String -> FilePath -> Cache -> IO ()
+ saveCache version fn cash = do
+-  bs <- writeSerializedCompressedBS (forceCache cash)
+-  h <- openBinaryFile fn WriteMode
++  -- LZ77, since the cache is written after every change and LZMA is slow.
++  bs <- handleWriteToByteString $ \ h -> do
++    h' <- addLZ77 h
++    hSerialize h' (forceCache cash)
++    hFlush h'
++  -- Rename into place, so nobody reads a partly written cache.
++  t <- getTimeMilli
++  (tmp, h) <- openBinaryTempFile (takeDirectory fn) (takeFileName fn ++ show t ++ ".tmp")
+   BS.hPut h (cacheHeader version)
+   BS.hPut h bs
+   hClose h
++  renameFile tmp fn
+ 
+ data LoadedCache
+   = NoCacheFile                         -- there is no cache file
+@@ -183,6 +195,6 @@
+       bs <- BS.hGetContents hin
+       let hdr = cacheHeader version
+       if hdr `BS.isPrefixOf` bs then
+-        LoadedCache <$> readSerializedBS (BS.drop (BS.length hdr) bs)
++        LoadedCache <$> withByteStringHandle (BS.drop (BS.length hdr) bs) (\ h -> addLZ77 h >>= hDeserialize)
+       else
+         return OtherCompiler
+--- a/src/MicroHs/Interactive.hs
++++ b/src/MicroHs/Interactive.hs
+@@ -90,7 +90,7 @@
+   unless compiledWithMhs $ do
+     --putStrLnI "WARNING: Not compiled with mhs, so limited functionality."
+     mhsError "The interactive system currently only works with mhs"
+-  ccash <- getCached flags
++  ccash <- getCached flags (map mkIdent mdls)
+   cash <- loadEmbedded flags ccash
+   let startMdl = preamble ++ unlines (map ("import " ++) mdls)
+ {-
+@@ -119,9 +119,10 @@
+ 
+ startInteractive :: I ()
+ startInteractive = do
++  old <- gets isCache
+   reload
+   is <- get
+-  liftIO $ maybeSaveCache (isFlags is) (isCache is)
++  liftIO $ maybeSaveCache (isFlags is) old (isCache is)
+   let line "" = return ()
+       line (':':r) = do _ <- command r; return ()
+       line s = oneline s
+--- a/src/MicroHs/Main.hs
++++ b/src/MicroHs/Main.hs
+@@ -365,9 +365,9 @@
+ mainCompile flags mn = do
+   t0 <- getTimeMilli
+   (cash, (rmn, allDefs')) <- do
+-    cash <- getCached flags
++    cash <- getCached flags [mn]
+     (rds, _, cash') <- compileCacheTop flags mn cash
+-    maybeSaveCache flags cash'
++    maybeSaveCache flags cash cash'
+     return (cash', rds)
+ 
+   t1 <- getTimeMilli

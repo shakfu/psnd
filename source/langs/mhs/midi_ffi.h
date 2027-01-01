@@ -49,8 +49,11 @@ int midi_pitch_bend(int channel, int value);
 /* Convert cents offset to pitch bend value (-8192 to 8191) */
 int midi_cents_to_bend(int cents);
 
-/* Sleep for given milliseconds */
-void midi_sleep(int ms);
+/* Sleep for given milliseconds. Returns 1 if midi_set_interrupt() cut it short */
+int midi_sleep(int ms);
+
+/* Make midi_sleep() return 1 at once, until turned off again */
+void midi_set_interrupt(int on);
 
 /* All notes off on all channels */
 void midi_panic(void);

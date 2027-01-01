@@ -39,10 +39,10 @@ def patch_eval(input_path: str, output_path: str, rename_malloc: bool) -> None:
     # Add extern declarations before ffi_table
     extern_decl = (
         '/* Forward declarations for VFS overrides - provided by mhs_ffi_override.c */\n'
-        'extern from_t mhs_fopen(int s);\n'
-        'extern from_t mhs_opendir(int s);\n'
-        'extern from_t mhs_readdir(int s);\n'
-        'extern from_t mhs_closedir(int s);\n\n'
+        'extern from_t mhs_fopen(struct engine *eng, int s);\n'
+        'extern from_t mhs_opendir(struct engine *eng, int s);\n'
+        'extern from_t mhs_readdir(struct engine *eng, int s);\n'
+        'extern from_t mhs_closedir(struct engine *eng, int s);\n\n'
     )
 
     # Insert before "const struct ffi_entry ffi_table[] = {"

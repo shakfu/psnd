@@ -1,6 +1,26 @@
-/* Copyright 2025 Lennart Augustsson
+/* Copyright 2025-2026 Lennart Augustsson
  * See LICENSE file for full license.
  */
+
+#include <limits.h>             /* ULONG_MAX, ULLONG_MAX for the FFS selection */
+
+/*
+ * Return the allocated size of a malloc'd block (p is non-NULL).
+ * Used for external memory GC accounting.
+ */
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+static inline size_t mhs_malloc_size(void *p) { return malloc_size(p); }
+#define MALLOC_SIZE mhs_malloc_size
+#elif defined(__FreeBSD__)
+#include <malloc_np.h>
+static inline size_t mhs_malloc_size(void *p) { return malloc_usable_size(p); }
+#define MALLOC_SIZE mhs_malloc_size
+#elif defined(__linux__) || defined(__EMSCRIPTEN__)
+#include <malloc.h>
+static inline size_t mhs_malloc_size(void *p) { return malloc_usable_size(p); }
+#define MALLOC_SIZE mhs_malloc_size
+#endif
 
 /*
  * Find First Set
@@ -21,8 +41,10 @@
 #define FFS ffsl
 
 #elif defined(__has_builtin)
-#if __has_builtin(__builtin__ffsl)
+#if UINTPTR_MAX == ULONG_MAX && __has_builtin(__builtin_ffsl)
 #define FFS __builtin_ffsl
+#elif UINTPTR_MAX == ULLONG_MAX && __has_builtin(__builtin_ffsll)
+#define FFS __builtin_ffsll
 #endif  /* __has_builtin(__builtin_ffsl) */
 #endif  /* if defined(...) */
 #endif  /* INTPTR_MAX == 0x7fffffff */
@@ -87,7 +109,19 @@ void c_end_draw(void) {
 }
 
 /* Allow a thread switch in yield() */
-#define YIELD_EXTRA do { if (!is_drawing) emscripten_sleep(0); } while(0)
+static inline void
+yield_extra(void)
+{
+  static double last;
+  double now = emscripten_get_now();
+  if (!is_drawing && (now - last) > 32) {
+    /* Only do this a few time a second.  If done too often JS will enforce a minimum 4ms delay. */
+    last = now;
+    emscripten_sleep(0);
+  }
+}
+
+#define YIELD_EXTRA yield_extra()
 
 // Create a C function called c_waitForFrame
 // that executes the JavaScript inside the block.
@@ -98,6 +132,26 @@ EM_ASYNC_JS(void, c_waitForFrame, (), {
         });
     });
 });
+
+/* Fetch a URL using the browser Fetch API and save it to Emscripten MEMFS.
+ * Returns 0 on success, HTTP status (>0) on HTTP error, or -2 on network error.
+ */
+EM_ASYNC_JS(int, mhs_fetch_url, (const char *url_ptr, const char *dest_ptr), {
+    try {
+        const url = UTF8ToString(url_ptr);
+        const dest = UTF8ToString(dest_ptr);
+        const resp = await fetch(url);
+        if (!resp.ok) {
+            return resp.status || 1;
+        }
+        const buf = new Uint8Array(await resp.arrayBuffer());
+        FS.writeFile(dest, buf);
+        return 0;
+    } catch (e) {
+        return -2;
+    }
+});
+#define HAVE_MHS_FETCH_URL 1
 
 #else  /* USE_WEB_INPUT */
 
@@ -267,6 +321,9 @@ uint64_t end_kperf(void) { return 0; }
 #elif defined(__APPLE__) && defined(__MACH__)
 #include <mach-o/dyld.h>
 #include <limits.h>
+#elif defined(__FreeBSD__)
+#include <sys/auxv.h>
+#include <limits.h>
 #endif
 
 /* Return path to executable as a null-terminated UTF-8 string. */
@@ -291,6 +348,14 @@ get_executable_path(void)
     free(buf);
     return NULL;
 
+#elif defined(__FreeBSD__)
+    /* The path the program was started by, which the kernel passes in the
+       auxiliary vector, as it does for the run-time linker's $ORIGIN */
+    char buf[PATH_MAX];
+    if (elf_aux_info(AT_EXECPATH, buf, sizeof buf) != 0)
+      return NULL;
+    return realpath(buf, NULL);
+
 #else  /* Unsupported */
     return NULL;
 #endif
@@ -303,6 +368,9 @@ get_executable_path(void)
 #include <unistd.h>
 #include <fcntl.h>
 #include <dirent.h>
+#if WANT_THREADS
+#include <pthread.h>
+#endif
 
 /* Encoding shared with the Haskell side */
 #define PERM_SEARCH 8
@@ -362,8 +430,15 @@ set_permissions(const char *path, int perms)
     uperms |= S_IXUSR;
   }
   uperms |= (uperms >> 3) | (uperms >> 6); /* copy user permissions to all field */
+#if WANT_THREADS
+  static pthread_mutex_t umask_mtx = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&umask_mtx);
+#endif
   mask = umask(0);                         /* grab current umask */
   umask(mask);
+#if WANT_THREADS
+  pthread_mutex_unlock(&umask_mtx);
+#endif
   uperms &= ~mask;                         /* mask new permission according to umask */
 
   uperms |= st.st_mode & ~0777;            /* copy other mode bits */
@@ -372,4 +447,184 @@ set_permissions(const char *path, int perms)
   close(fd);
   return result;
 }
+
+int64_t
+get_file_size(const char *path)
+{
+  struct stat st;
+
+  if (stat(path, &st) < 0) {
+    return -1;
+  }
+  return st.st_size;
+}
+
+char *
+canon_path(const char *path)
+{
+  return realpath(path, NULL);
+}
+
+int
+rename_path(const char *old, const char *new, int replace)
+{
+  (void)replace;
+  return rename(old, new);
+}
+
+int64_t
+get_fd_size(int fd)
+{
+  struct stat st;
+
+  if (fstat(fd, &st) < 0) {
+    return -1;
+  }
+  return st.st_size;
+}
+
+#if WANT_STDIO
+int64_t
+get_FILE_size(FILE *f)
+{
+  int fd = fileno(f);
+  if (fd < 0) {
+    return -1;
+  }
+  return get_fd_size(fd);
+}
+#endif  /* WANT_STDIO */
+
+int
+set_fd_size(int fd, int64_t size)
+{
+  if (size < 0 || size != (off_t)size) {
+    return -1;
+  }
+  return ftruncate(fd, (off_t)size) == 0 ? 0 : -1;
+}
+
+#if WANT_STDIO
+int
+set_FILE_size(FILE *f, int64_t size)
+{
+  int fd = fileno(f);
+  if (fd < 0) {
+    return -1;
+  }
+  return set_fd_size(fd, size);
+}
+#endif  /* WANT_STDIO */
+
 #endif  /* WANT_DIR */
+
+#if WANT_FILE_TIME
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <time.h>
+
+/* The time of the last modification of a file, -1 on error */
+time_t
+get_file_mtime(const char *path)
+{
+  struct stat st;
+
+  if (stat(path, &st) < 0) {
+    return -1;
+  }
+  return st.st_mtime;
+}
+
+/* The time of the last access of a file, -1 on error */
+time_t
+get_file_atime(const char *path)
+{
+  struct stat st;
+
+  if (stat(path, &st) < 0) {
+    return -1;
+  }
+  return st.st_atime;
+}
+#endif  /* WANT_FILE_TIME */
+
+#if WANT_THREADS
+/*
+ * Locks and condition variables are those of the C11 <threads.h>.
+ * A C library without it (macOS, and glibc before 2.28), or where it lives
+ * in a separate library (FreeBSD's libstdthreads, not libc/libpthread), gets
+ * c11threads.h instead, which implements <threads.h> with pthreads.
+ */
+#if defined(__STDC_NO_THREADS__) || defined(__FreeBSD__)
+#define USE_C11THREADS 1
+#elif defined(__has_include)
+#if !__has_include(<threads.h>)
+#define USE_C11THREADS 1
+#endif
+#endif
+#if defined(USE_C11THREADS)
+#include "c11threads.h"
+#else
+#include <threads.h>
+#endif
+#include <pthread.h>
+#include <signal.h>
+
+struct thread_start {
+  void (*fun)(void *);
+  void *arg;
+};
+
+static void *
+thread_main(void *p)
+{
+  struct thread_start ts = *(struct thread_start *)p;
+  free(p);
+  ts.fun(ts.arg);
+  return 0;
+}
+
+/*
+ * Start an OS thread that runs fun(arg), with a stack of stack_size bytes.
+ * The thread is detached: it ends when fun returns, and nobody waits for it.
+ * Returns 0 if the thread cannot be started.
+ * (This is not thrd_create() from <threads.h>, which cannot set the stack size.)
+ */
+int
+thread_create(void (*fun)(void *), void *arg, size_t stack_size)
+{
+  struct thread_start *ts;
+  pthread_attr_t attr;
+  pthread_t thr;
+  sigset_t sigs, old;
+  int r;
+
+  ts = malloc(sizeof *ts);
+  if (!ts)
+    return 0;
+  ts->fun = fun;
+  ts->arg = arg;
+  if (pthread_attr_init(&attr) != 0) {
+    free(ts);
+    return 0;
+  }
+  (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  (void)pthread_attr_setstacksize(&attr, stack_size); /* on failure the thread gets the default size */
+  /* The thread starts with the signal mask of its creator.  Block the signals
+   * meant for the process, so they are delivered to the thread that runs
+   * Haskell (SIGINT interrupts its poll()).  A fault stays with its thread. */
+  sigfillset(&sigs);
+  sigdelset(&sigs, SIGSEGV);
+  sigdelset(&sigs, SIGBUS);
+  sigdelset(&sigs, SIGFPE);
+  sigdelset(&sigs, SIGILL);
+  sigdelset(&sigs, SIGTRAP);
+  (void)pthread_sigmask(SIG_BLOCK, &sigs, &old);
+  r = pthread_create(&thr, &attr, thread_main, ts);
+  (void)pthread_sigmask(SIG_SETMASK, &old, 0);
+  (void)pthread_attr_destroy(&attr);
+  if (r != 0)
+    free(ts);
+  return r == 0;
+}
+#endif  /* WANT_THREADS */

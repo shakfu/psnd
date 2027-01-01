@@ -1,4 +1,4 @@
--- Copyright 2023,2024 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module System.IO(
   module System.IO.Base,
@@ -9,9 +9,11 @@ module System.IO(
   NewlineMode(..),
 
   TextEncoding,
-  mkTextEncoding, hSetEncoding,
+  mkTextEncoding, hSetEncoding, hGetEncoding,
   latin1, utf8, utf8_bom, utf16, utf16le, utf16be, utf32, utf32le, utf32be, localeEncoding, char8,
   SeekMode(..),
+  hSeek,
+  hTell,
   hIsOpen,
   hIsClosed,
   hIsReadable,
@@ -21,6 +23,7 @@ module System.IO(
   hGetEcho,
   hSetEcho,
   hReady,
+  hGetFd,
 
   ) where
 import qualified Prelude()              -- do not import Prelude
@@ -29,12 +32,15 @@ import Control.Concurrent.MVar
 import Control.Exception
 import Control.Monad.Fix
 import Data.Bounded
-import Data.IORef
+import Data.Int.Int64
+import Data.Integer_Type
+import Foreign.C.Types(CInt)
+import Foreign.Ptr
 import Mhs.Builtin
 import System.IO.Base
 import System.IO.Error
+import System.IO.Internal(BFILE, HandleState(..), getHandleState, withHandleLocked)
 import System.IO.Unsafe(unsafeInterleaveIO)
-import System.IO_Handle
 import Text.Read
 
 readLn :: Read a => IO a
@@ -71,6 +77,12 @@ fixIO k = do
 instance MonadFix IO where
   mfix = fixIO
 
+instance Semigroup a => Semigroup (IO a) where
+  (<>) = liftA2 (<>)
+
+instance Monoid a => Monoid (IO a) where
+  mempty = pure mempty
+
 data Newline = LF | CRLF
   deriving (Eq, Ord, Show, Read)
 
@@ -83,13 +95,23 @@ data NewlineMode = NewlineMode {inputNL :: Newline, outputNL :: Newline}
 
 data TextEncoding = UTF8
 
+instance Show TextEncoding where
+  show UTF8 = "UTF-8"
+
 mkTextEncoding :: String -> IO TextEncoding
 mkTextEncoding "UTF-8//ROUNDTRIP" = return UTF8
 mkTextEncoding _ = error "unknown text encoding"
 
--- XXX Always in UTF8 mode
+-- XXX Always in UTF8 mode when in text mode
 hSetEncoding :: Handle -> TextEncoding -> IO ()
 hSetEncoding _ _ = return ()
+
+-- | Return the current 'TextEncoding' for the handle, or 'Nothing' if
+-- the handle is in binary mode (i.e. has no UTF-8 transducer layer).
+hGetEncoding :: Handle -> IO (Maybe TextEncoding)
+hGetEncoding h = withOpenBFILE "hGetEncoding" h $ \ p -> do
+  t <- c_bfile_is_text p
+  return $ if t /= 0 then Just UTF8 else Nothing
 
 latin1, utf8, utf8_bom, utf16, utf16le, utf16be, utf32, utf32le, utf32be, localeEncoding, char8 :: TextEncoding
 latin1 = UTF8
@@ -111,13 +133,9 @@ data SeekMode = AbsoluteSeek | RelativeSeek | SeekFromEnd
 
 -------
 
--- XXX This currently does nothing.
-hIsTerminalDevice :: Handle -> IO Bool
-hIsTerminalDevice _ = return True
-
 hIsOpen :: Handle -> IO Bool
-hIsOpen (Handle _ r _) = do
-  s <- readIORef r
+hIsOpen h = do
+  s <- getHandleState h
   return $
     case s of
       HSemiClosed -> False
@@ -125,16 +143,16 @@ hIsOpen (Handle _ r _) = do
       _ -> True
 
 hIsClosed :: Handle -> IO Bool
-hIsClosed (Handle _ r _) = do
-  s <- readIORef r
+hIsClosed h = do
+  s <- getHandleState h
   return $
     case s of
       HClosed -> True
       _ -> False
 
 hIsReadable :: Handle -> IO Bool
-hIsReadable (Handle _ r _) = do
-  s <- readIORef r
+hIsReadable h = do
+  s <- getHandleState h
   return $
     case s of
       HRead -> True
@@ -142,17 +160,42 @@ hIsReadable (Handle _ r _) = do
       _ -> False
 
 hIsWritable :: Handle -> IO Bool
-hIsWritable (Handle _ r _) = do
-  s <- readIORef r
+hIsWritable h = do
+  s <- getHandleState h
   return $
     case s of
       HWrite -> True
       HReadWrite -> True
       _ -> False
 
--- XXX This currently does nothing.
+foreign import ccall unsafe "seekb" c_seekb :: Int64 -> Int -> Ptr BFILE -> IO Int64
+
+withOpenBFILE :: String -> Handle -> (Ptr BFILE -> IO a) -> IO a
+withOpenBFILE loc h io =
+  withHandleLocked h $ \ st p ->
+    case st of
+      HClosed     -> ioError (mkIOError illegalOperationErrorType loc (Just h) Nothing)
+      HSemiClosed -> ioError (mkIOError illegalOperationErrorType loc (Just h) Nothing)
+      _           -> io p
+
 hIsSeekable :: Handle -> IO Bool
-hIsSeekable _ = return False
+hIsSeekable h = withOpenBFILE "hIsSeekable" h (fmap (>= 0) . c_seekb 0 1)
+
+hSeek :: Handle -> SeekMode -> Integer -> IO ()
+hSeek h mode off = withOpenBFILE "hSeek" h $ \ p -> do
+  when (off < toInteger (minBound :: Int64) || off > toInteger (maxBound :: Int64)) $
+    ioError (IOError (Just h) InvalidArgument "hSeek" "offset out of range" Nothing Nothing)
+  r <- c_seekb (fromInteger off) (fromEnum mode) p
+  when (r < 0) $
+    ioError (IOError (Just h) IllegalOperation "hSeek" "cannot seek" Nothing Nothing)
+
+hTell :: Handle -> IO Integer
+hTell h = withOpenBFILE "hTell" h $ \ p -> do
+  r <- c_seekb 0 1 p
+  if r < 0 then
+    ioError (IOError (Just h) IllegalOperation "hTell" "handle is not seekable" Nothing Nothing)
+   else
+    return (toInteger r)
 
 -- XXX This currently does nothing.
 hGetEcho :: Handle -> IO Bool
@@ -165,3 +208,17 @@ hSetEcho _ _ = return ()
 -- XXX This currently does nothing.
 hReady :: Handle -> IO Bool
 hReady _ = return False
+
+foreign import ccall unsafe "bfile_fd" c_bfile_fd :: Ptr BFILE -> IO CInt
+foreign import ccall unsafe "bfile_is_text" c_bfile_is_text :: Ptr BFILE -> IO Int
+
+-- | The OS file descriptor underlying a handle.
+-- Fails with 'IllegalOperation' if the handle has no descriptor
+-- (e.g. a memory handle). The descriptor is only valid while the
+-- handle is open; flush the handle first if buffered output matters.
+hGetFd :: Handle -> IO CInt
+hGetFd h = withOpenBFILE "hGetFd" h $ \ p -> do
+  fd <- c_bfile_fd p
+  when (fd < 0) $
+    ioError (IOError (Just h) IllegalOperation "hGetFd" "handle has no file descriptor" Nothing Nothing)
+  return fd

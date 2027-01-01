@@ -15,7 +15,6 @@ module Data.Typeable (
   --
   Proxy(..),
   --
-  TypeRep,
   rnfTypeRep,
   showsTypeRep,
   mkFunTy,
@@ -24,7 +23,7 @@ module Data.Typeable (
   splitTyConApp,
   typeRepArgs,
   typeRepTyCon,
-  typeRepFimgerprint,
+  typeRepFingerprint,
   --
   TyCon,
   tyConPackage,
@@ -48,6 +47,7 @@ import Data.Proxy
 import Data.Ratio
 import Data.Type.Equality
 import Data.Void
+import Mhs.StaticPtr(StaticPtr)
 import System.IO.MD5
 import Unsafe.Coerce
 
@@ -86,8 +86,8 @@ instance Show TypeRep where
 showsTypeRep :: TypeRep -> ShowS
 showsTypeRep = shows
 
-typeRepFimgerprint :: TypeRep -> MD5CheckSum
-typeRepFimgerprint (TypeRep m _ _) = m
+typeRepFingerprint :: TypeRep -> MD5CheckSum
+typeRepFingerprint (TypeRep m _ _) = m
 
 typeRepTyCon :: TypeRep -> TyCon
 typeRepTyCon (TypeRep _ tc _) = tc
@@ -216,6 +216,7 @@ deriving instance Typeable Integer
 deriving instance Typeable []
 deriving instance Typeable Maybe
 deriving instance Typeable Ordering
+deriving instance Typeable StaticPtr
 
 prim :: forall a . String -> a -> TypeRep
 prim n = _mkTyCon "Primitives" n

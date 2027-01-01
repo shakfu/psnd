@@ -1,9 +1,10 @@
--- Copyright 2023 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
+{-# OPTIONS_GHC -Wno-orphans #-}
 module MicroHs.Ident(
   Line, Col,
   Ident,
-  mkIdent, unIdent, isIdent,
+  mkIdent, unIdent, isIdent, isPrefixIdent,
   qualIdent, showIdent, setSLocIdent,
   ppIdent,
   mkIdentSLoc,
@@ -24,7 +25,8 @@ module MicroHs.Ident(
   ) where
 import qualified Prelude(); import MHSPrelude hiding(head)
 import Data.Char
-import Text.PrettyPrint.HughesPJLiteClass
+import Data.List(isPrefixOf)
+import Mhs.Text.PrettyPrint.HughesPJLiteClass
 import MicroHs.List(dropEnd)
 
 import Data.Text(Text, pack, unpack, append, head, cons)
@@ -49,8 +51,10 @@ appendDot x y = x ++ ('.':y)
 type Line = Int
 type Col  = Int
 
+{- Move to MHSPrelude
 data SLoc = SLoc FilePath Line Col
-  deriving (Show)
+  deriving (Show, Eq)
+-}
 
 -- instance Show SLoc where
 --  show (SLoc f l c) = show f ++ "," ++ show l ++ ":" ++ show c
@@ -58,8 +62,10 @@ data SLoc = SLoc FilePath Line Col
 instance Pretty SLoc where
   pPrintPrec d _ (SLoc f l c) = pPrint0 d f <> text "," <> pPrint0 d l <> text ":" <> pPrint0 d c
 
+-- The file name is shared by all the locations in a file, so it is not
+-- traversed.  mkIdentSLoc forces the location of an identifier.
 instance NFData SLoc where
-  rnf (SLoc a b c) = rnf a `seq` rnf b `seq` rnf c
+  rnf (SLoc a b c) = a `seq` b `seq` c `seq` ()
 
 data Ident = Ident SLoc Text
 --  deriving (Show)
@@ -101,7 +107,7 @@ mkIdent :: String -> Ident
 mkIdent = mkIdentSLoc noSLoc
 
 mkIdentSLoc :: SLoc -> String -> Ident
-mkIdentSLoc l = Ident l . pack
+mkIdentSLoc l s = rnf l `seq` Ident l (pack s)
 
 unIdent :: Ident -> String
 unIdent (Ident _ s) = unpack s
@@ -115,8 +121,22 @@ showIdent (Ident _ i) = unpack i
 ppIdent :: Ident -> Doc
 ppIdent (Ident _ i) = text $ unpack i
 
+-- Test if an identifier has the given name.
+-- The pack is outside the lambda, so that a partial application, like the
+-- isIdent "->" in getArrow, does it once instead of on every call.
+-- With  isIdent s (Ident _ i) = pack s == i  the code is
+-- B D_2 (Z (B (==) pack)), and Z (Z x y z = x y) rebuilds the pack each
+-- time the partial application gets an Ident.  Binding the pack with a
+-- let or where does not help, since eLet in the desugarer substitutes a
+-- variable that is used once, even under a lambda.
+-- See the note on Z, B', and C'B in MicroHs.Abstract.
 isIdent :: String -> Ident -> Bool
-isIdent s (Ident _ i) = pack s == i
+isIdent s = (\ t (Ident _ i) -> t == i) (pack s)
+
+-- Test if an identifier starts with the given string.
+-- This uses the String isPrefixOf, since the Hugs Data.Text has no isPrefixOf.
+isPrefixIdent :: String -> Ident -> Bool
+isPrefixIdent s (Ident _ i) = s `isPrefixOf` unpack i
 
 qualIdent :: HasCallStack =>
              Ident -> Ident -> Ident
@@ -197,10 +217,10 @@ isDummyIdent (Ident _ s) = s == pack "_"
 showSLoc :: SLoc -> String
 showSLoc (SLoc fn l c) =
   if null fn then "no location" else
-  show fn ++ ": " ++
+  fn ++ ":" ++
     if l == 0  then "no location" else
     if l == -1 then "end-of-file" else
-    "line " ++ show l ++ ", col " ++ show c
+    show l ++ ":" ++ show c
 
 slocFile :: SLoc -> FilePath
 slocFile (SLoc f _ _) = f

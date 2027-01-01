@@ -1,10 +1,10 @@
--- Copyright 2023-2025 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 {-# OPTIONS_GHC -Wno-incomplete-uni-patterns -Wno-unused-imports -Wno-unused-do-bind #-}
 module MicroHs.TypeCheck(
   typeCheck,
   TModule(..), showTModule,
-  GlobTables, emptyGlobTables, mergeGlobTables,
+  GlobTables(..), emptyGlobTables, mergeGlobTables, deleteModuleGlobTables, filterGlobTables,
   impossible, impossibleShow,
   mkClassConstructor,
   mkSuperSel,
@@ -21,31 +21,30 @@ import Control.Applicative
 import Control.Monad
 import qualified Data.ByteString.Char8 as BS
 import Data.Char
-import Data.Function
 import Data.List
 import Data.Maybe
 import MicroHs.Builtin
 import MicroHs.Deriving
+import MicroHs.EncodeData(maxConstructors, maxFields)
+import MicroHs.Error(MhsError(MhsTypeError))
 import MicroHs.Expr
 import MicroHs.Fixity
 import MicroHs.Flags
 import MicroHs.Graph
 import MicroHs.Ident
 import qualified MicroHs.IdentMap as M
-import qualified MicroHs.IntMap as IM
+import qualified Mhs.WordMap as WM
 import MicroHs.List
 import MicroHs.Names
+import MicroHs.Lex(readInt)
 import MicroHs.Parse(dotDotIdent)
 import MicroHs.SymTab
 import MicroHs.TCMonad
-import Text.PrettyPrint.HughesPJLiteClass
+import Mhs.Text.PrettyPrint.HughesPJLiteClass
 import Debug.Trace
 
 --primitiveKinds :: [String]
 --primitiveKinds = [nameType, nameConstraint, nameSymbol, nameNat]
-
-maxTuple :: Int
-maxTuple = 15
 
 deriveClassTypeable :: Bool
 deriveClassTypeable = True
@@ -69,7 +68,7 @@ emptyGlobTables = GlobTables { gSynTable = M.empty, gDataTable = M.fromList data
   -- XXX Could fill the initial symbol table from this
   where dataTuples :: [(Ident, EDef)]
         dataTuples = [ (con, Data (con, map (\ v -> IdKind v eDummy) vs) [Constr [] [] con False (Left $ map (\v-> (False, EVar v)) vs)] [])
-                     | n <- 0:[2..15]
+                     | n <- 0:[2..maxTuple]
                      , let con = tupleConstr noSLoc n
                      , let vs = map (mkIdent . ("a" ++) . show) [1 .. n] ]
 
@@ -79,6 +78,50 @@ mergeGlobTables g1 g2 =
                gDataTable = M.merge (gDataTable g1) (gDataTable g2),
                gClassTable = M.merge (gClassTable g1) (gClassTable g2),
                gInstInfo = M.mergeWith mergeInstInfo (gInstInfo g1) (gInstInfo g2) }
+
+-- Remove what a module has added to the global tables, e.g., when it is
+-- removed from the compilation cache.  The type synonyms, data types, and
+-- classes are the ones qualified by the module name.  The instances are the
+-- ones whose dictionaries are among the given instance identifiers, i.e.,
+-- the instance bindings of the module.
+deleteModuleGlobTables :: IdentModule -> [Ident] -> GlobTables -> GlobTables
+deleteModuleGlobTables mn insts g =
+  GlobTables { gSynTable = delOwn (gSynTable g),
+               gDataTable = delOwn (gDataTable g),
+               gClassTable = delOwn (gClassTable g),
+               gInstInfo = M.fromList (mapMaybe delInsts (M.toList (gInstInfo g))) }
+  where
+    delOwn :: forall a . M.Map a -> M.Map a
+    delOwn m = foldr M.delete m [ i | i <- M.keys m, qualOf i == mn ]
+    instSet = M.fromList [ (i, ()) | i <- insts ]
+    isOwn (EVar i) = isJust (M.lookup i instSet)
+    isOwn _ = False
+    delInsts (c, InstInfo m l fds) =
+      let m' = M.fromList [ ie | ie@(_, e) <- M.toList m, not (isOwn e) ]
+          l' = [ d | d@(InstDict e _ _ _) <- l, not (isOwn e) ]
+      in  if M.null m' && null l' then Nothing else Just (c, InstInfo m' l' fds)
+
+-- Keep only what the given modules have added to the global tables.
+-- Dual of deleteModuleGlobTables, used when building a package so that
+-- dependency tables (and built-in tuple data definitions) are not duplicated
+-- into every package.
+filterGlobTables :: [IdentModule] -> [Ident] -> GlobTables -> GlobTables
+filterGlobTables mns insts g =
+  GlobTables { gSynTable   = keepOwn (gSynTable g),
+               gDataTable  = keepOwn (gDataTable g),
+               gClassTable = keepOwn (gClassTable g),
+               gInstInfo   = M.fromList (mapMaybe keepInsts (M.toList (gInstInfo g))) }
+  where
+    mnSet = M.fromList [ (mn, ()) | mn <- mns ]
+    keepOwn :: forall a . M.Map a -> M.Map a
+    keepOwn m = M.fromList [ ie | ie@(i, _) <- M.toList m, isJust (M.lookup (qualOf i) mnSet) ]
+    instSet = M.fromList [ (i, ()) | i <- insts ]
+    isOwn (EVar i) = isJust (M.lookup i instSet)
+    isOwn _ = False
+    keepInsts (c, InstInfo m l fds) =
+      let m' = M.fromList [ ie | ie@(_, e) <- M.toList m, isOwn e ]
+          l' = [ d | d@(InstDict e _ _ _) <- l, isOwn e ]
+      in  if M.null m' && null l' then Nothing else Just (c, InstInfo m' l' fds)
 
 type Symbols = (SymTab, SymTab)
 
@@ -119,7 +162,8 @@ typeCheck flags globs impt aimps (EModule mn exps defs) =
            impMdls = [(fromMaybe m mm, tm) | (ImportSpec _ _ m mm _, tm) <- imps]
            allMdls = thisMdl : impMdls
            (texps, vexps) =
-             unzip $ map (getTVExps impMap (typeTable tcs) (valueTable tcs) (assocTable tcs)) exps
+             let tys = typeTable tcs; vals = valueTable tcs; ast = assocTable tcs in
+             unzip $ map (getTVExps impMap tys vals ast) (gatherAssoc tys vals ast exps)
              where impMap = M.fromListWith (++) [(i, [m]) | (i, m) <- allMdls]
            fexps = map (tFixDefs . snd) allMdls
            sexps = synTable tcs
@@ -128,11 +172,23 @@ typeCheck flags globs impt aimps (EModule mn exps defs) =
            ctbl  = classTable tcs
            dflts = M.fromList $ filter ((`elem` ds) . fst) $ M.toList $ defaults tcs
                  where ds = [ tyQIdent $ expLookup ti (typeTable tcs) | ExpDefault ti <- exps ]
-         in  ( tModule mn (nubBy ((==) `on` fst) (concat fexps)) (concat texps) (concat vexps) dflts tds
+         in  ( tModule mn (nubFixDefs (concat fexps)) (concat texps) (concat vexps) dflts tds
              , GlobTables { gSynTable = sexps, gDataTable = dexps, gClassTable = ctbl, gInstInfo = iexps }
              , (typeTable tcs, valueTable tcs)
              , tcs
              )
+
+-- Keep the first fixity of each identifier, in order.
+-- Same as nubBy ((==) `on` fst), which is quadratic, and the list has the
+-- fixities of all the imported modules.
+nubFixDefs :: [FixDef] -> [FixDef]
+nubFixDefs = go M.empty
+  where
+    go _ [] = []
+    go seen (d@(i, _) : ds) =
+      case M.lookup i seen of
+        Just _  -> go seen ds
+        Nothing -> d : go (M.insert i () seen) ds
 
 -- A hack to force evaluation of errors.
 -- This should be redone to all happen in the T monad.
@@ -152,12 +208,18 @@ filterImports it@(ImportSpec _ _ _ _ Nothing, _) = it
 filterImports (imp@(ImportSpec _ _ _ _ (Just (hide, is))), TModule mn fx ts vs ds a) =
   let
     keep x xs = elem x xs /= hide
-    ivs  = [ i | ImpValue i <- is ]
+    -- A bare uppercase `C` (ImpTypeAbs) names a type/class, and in a hiding
+    -- list also hides a data constructor or pattern synonym (matching GHC's
+    -- IEThingAbs). `C()` and `type C` (ImpTypeSome) name only the type/class.
+    iabs = [ i | ImpTypeAbs i <- is ]
+    ivs  = [ i | ImpValue i <- is ] ++ (if hide then iabs else [])
     vs'  = filter (\ (ValueExport i _) -> keep i ivs) vs ++
            if hide then []
            else [ ve | TypeExport _ _ ves <- ts, ve@(ValueExport i _) <- ves, i `elem` ivs ]
     aits = [ i | ImpTypeAll i <- is ]         -- all T(..) imports
-    its  = [ i | ImpTypeSome i _ <- is ] ++ aits
+    its  = [ i | ImpTypeSome i _ <- is ] ++ aits ++ iabs
+    -- A bare `C` acts like `C()` for the type/class itself.
+    tss  = [ (i, xs) | ImpTypeSome i xs <- is ] ++ [ (i, []) | i <- iabs ]
     -- Hide the type name, but not all it's parts.
     -- Processing the TypeExport to extract the constructors/fields/methods/defaultmethods
     -- is done later in mkTCState, so we can't remove the export.
@@ -168,11 +230,12 @@ filterImports (imp@(ImportSpec _ _ _ _ (Just (hide, is))), TModule mn fx ts vs d
       if hide then
         let ok xs (ValueExport i _) = i `notElem` ivs && i `notElem` xs in
         [ TypeExport i e (filter (ok []) ves) | TypeExport i e ves <- ts, i `notElem` its ] ++   -- no hiding of these types, but maybe fields
-        [ r | TypeExport i e ves <- ts, ImpTypeSome i' xs <- is, i == i', r <- mkTypeExport i e (filter (ok xs) ves) ]
+        [ r | TypeExport i e ves <- ts, i `notElem` aits, (i', xs) <- tss, i == i',
+              r <- mkTypeExport i e (filter (ok xs) ves) ]
       else
         let ok xs (ValueExport i _) = i `elem` ivs || i `elem` xs || isDefaultMethodId i in
         [ TypeExport i e                 ves  | TypeExport i e ves <- ts, i `elem` aits ] ++
-        [ TypeExport i e (filter (ok xs) ves) | TypeExport i e ves <- ts, ImpTypeSome i' xs <- is, i == i' ]
+        [ TypeExport i e (filter (ok xs) ves) | TypeExport i e ves <- ts, (i', xs) <- tss, i == i' ]
     allVs = map (\ (ValueExport i _) -> i) vs ++
             concatMap (\ (TypeExport _ _ xvs) -> map (\ (ValueExport i _) -> i) xvs) ts
     allTs = map (\ (TypeExport i _ _) -> i) ts
@@ -180,14 +243,33 @@ filterImports (imp@(ImportSpec _ _ _ _ (Just (hide, is))), TModule mn fx ts vs d
     (if hide then
        id -- don't complain about missing hidden identifiers; we use it for compatibility
      else
-       checkBad (ivs \\ allVs) .
-       checkBad (its \\ allTs))
+       checkBad (ivs `deleteAlls` allVs) .
+       checkBad (its `deleteAlls` allTs))
     (imp, TModule mn fx ts' vs' ds a)
 
 checkBad :: forall a . [Ident] -> a -> a
 checkBad [] a = a
 checkBad (i:_) _ =
   errorMessage (getSLoc i) $ "not exported: " ++ showIdent i
+
+-- When eporting a data type the associated selectors can be exported
+-- with the type or not.  E.g.
+--   module M(T, a) where data T = T { a :: Int }
+-- behaves the same as
+--   module M(T(a)) ...
+-- So for each type export item we gather up the associated selectors and add them.
+gatherAssoc :: TypeTable -> ValueTable -> AssocTable -> [ExportItem] -> [ExportItem]
+gatherAssoc tys vals ast exps =
+  let exported = [ (unQualIdent i, e) | ExpValue i <- exps
+                                      , Right e <- [stLookup "export" i vals] ]
+      gather :: ExportItem -> ExportItem
+      gather (ExpTypeSome ti is) | is /= [dotDotIdent] =
+        let same (ValueExport i e) = any (\ (i', e') -> i == i' && e == e') exported
+            xs = [ i | ve@(ValueExport i _) <- getAssocs ast $ tyQIdent $ expLookup ti tys
+                     , same ve ] \\ is
+        in  ExpTypeSome ti (xs ++ is)
+      gather e = e
+  in  map gather exps
 
 -- Type and value exports
 getTVExps :: forall a . M.Map [TModule a] -> TypeTable -> ValueTable -> AssocTable -> ExportItem ->
@@ -201,7 +283,7 @@ getTVExps impMap _ _ _ (ExpModule m) =
     _ -> errorMessage (getSLoc m) $ "undefined module: " ++ showIdent m
 getTVExps _ tys vals ast (ExpTypeSome ti is) =
   let e = expLookup ti tys
-      assc = getAssocs vals ast $ tyQIdent e   -- all associated values
+      assc = getAssocs ast $ tyQIdent e   -- all associated values
       ves = concatMap one is
       one i | i == dotDotIdent = assc          -- '..' means all associated values
             | otherwise =
@@ -217,7 +299,7 @@ getTVExps _ _ vals _ (ExpValue i) = ([], [ValueExport (unQualIdent i) (expLookup
 getTVExps _ _ _ _ (ExpDefault _) = ([], [])
 
 expLookup :: Ident -> SymTab -> Entry
-expLookup i m = either (errorMessage (getSLoc i)) id $ stLookup "export" i m
+expLookup i m = either throw id $ stLookup "export" i m
 
 tyQIdent :: Entry -> Ident
 tyQIdent (Entry (EVar qi) _) = qi
@@ -249,11 +331,11 @@ mkTModule tds tcs =
         _       -> Entry (EVar qi) t  -- XXX A hack for boot modules
 
     -- Find all value Entry for names associated with a type.
-    assoc i = getAssocs vt at (qualIdent mn i)
+    assoc i = getAssocs at (qualIdent mn i)
 
     -- All top level values possible to export.
     ves = [ ValueExport i (ventry i t') | Sign is t <- tds, let t' = expandSyn' st t, i <- is ] ++
-          [ ValueExport i (ventry i t') | ForImp _ _ qi t <- tds, let t' = expandSyn' st t, let i = unQualIdent qi ]
+          [ ValueExport i (ventry i t') | ForImp _ _ _ qi t <- tds, let t' = expandSyn' st t, let i = unQualIdent qi ]
       where st = synTable tcs
 
     -- All top level types possible to export.
@@ -273,8 +355,8 @@ mkTModule tds tcs =
 
 -- Find all value Entry for names associated with a type.
 -- XXX join stLookup code with tentry
-getAssocs :: (HasCallStack) => ValueTable -> AssocTable -> Ident -> [ValueExport]
-getAssocs _vt at ai = fromMaybe [] $ M.lookup ai at
+getAssocs :: (HasCallStack) => AssocTable -> Ident -> [ValueExport]
+getAssocs at ai = fromMaybe [] $ M.lookup ai at
 
 mkTCState :: IdentModule -> GlobTables -> [(ImportSpec, TModule a)] -> TCState
 mkTCState mdlName globs mdls =
@@ -289,7 +371,8 @@ mkTCState mdlName globs mdls =
         qsyms (ImportSpec _ _ _ mas _, TModule mn _ tes ves _ _) =
           let m = fromMaybe mn mas in
           [ (v, [e]) | ValueExport i e    <- ves,                        let { v = qualIdent    m i } ] ++
-          [ (v, [e]) | TypeExport  _ _ cs <- tes, ValueExport i e <- cs, let { v = qualIdentD e m i } ] ++
+          [ (v, [e]) | TypeExport  _ _ cs <- tes, ValueExport i e <- cs, let { v = qualIdentD e m i } ]
+        clsSyms =
           [ (v, [Entry (EVar v) t]) | (i, ClassInfo _ _ t _ _) <- M.toList (gClassTable globs), let { v = mkClassConstructor i } ]
         -- Default methods are always entered with their qualified original name.
         qualIdentD (Entry e _) m i | not (isDefaultMethodId i) = qualIdent m i
@@ -297,7 +380,7 @@ mkTCState mdlName globs mdls =
                                      case e of
                                        EVar qi -> qi
                                        _ -> undefined
-      in stFromList (concatMap usyms mdls) (concatMap qsyms mdls)
+      in stFromList (concatMap usyms mdls) (concatMap qsyms mdls ++ clsSyms)
     allTypes :: TypeTable
     allTypes =
       let
@@ -318,6 +401,9 @@ mkTCState mdlName globs mdls =
 
     dflts = foldr (mergeDefaults . tDefaults . snd) M.empty mdls
 
+    -- Every import makes its names available qualified with one of these.
+    quals = nub $ mdlName : [ fromMaybe mn mas | (ImportSpec _ _ _ mas _, TModule mn _ _ _ _ _) <- mdls ]
+
   in TC { moduleName = mdlName,
           unique = 1,
           fixTable = addPrimFixs allFixes,
@@ -326,12 +412,13 @@ mkTCState mdlName globs mdls =
           dataTable = gDataTable globs,
           valueTable = foldr (uncurry stInsertGlbA) allValues primValues,
           assocTable = allAssocs,
-          uvarSubst = IM.empty,
+          uvarSubst = WM.empty,
           tcMode = TCExpr,
           classTable = gClassTable globs,
           ctxTables = (gInstInfo globs, [], [], []),
           constraints = [],
-          defaults = dflts
+          defaults = dflts,
+          importQuals = quals
         }
 
 mergeDefaults :: Defaults -> Defaults -> Defaults
@@ -350,17 +437,20 @@ mergeInstInfo (InstInfo m1 l1 fds) (InstInfo m2 l2 _) =
       | i1 == i2  = e1
       | otherwise = errorMessage (getSLoc i1) $ "Multiple instances: " ++ showSLoc (getSLoc i2)
     mrg e1 _e2 = e1 -- XXX improve this
-    l = unionBy eqInstDict l1 l2
-  in  InstInfo m l fds
+    l = l1 ++ filter (\ d -> not (any (eqInstDict d) l1)) l2
+  -- Evaluate the spine of the list.  Otherwise the unions of all the merges
+  -- nest, each with a nubBy over the unevaluated list of the one before,
+  -- and evaluating the list in the end needs a very deep stack.
+  in  length l `seq` InstInfo m l fds
 
 -- Approximate equality for dictionaries.
 -- The important thing is to avoid exact duplicates in the instance table.
 eqInstDict :: InstDict -> InstDict -> Bool
-eqInstDict (InstDict e _) (InstDict e' _) = eqExpr e e'
+eqInstDict (InstDict e _ _ _) (InstDict e' _ _ _) = eqExpr e e'
 
 -- Identifier should only be seen with it's qualified name.
 isInstId :: Ident -> Bool
-isInstId i = (instPrefix ++ uniqIdentSep) `isPrefixOf` unIdent i
+isInstId = isPrefixIdent (instPrefix ++ uniqIdentSep)
 
 mkInstId :: SLoc -> EType -> Ident
 mkInstId loc ct = mkIdentSLoc loc $ instPrefix ++ uniqIdentSep ++ clsTy
@@ -397,25 +487,17 @@ addInstTable :: [InstDictC] -> T ()
 addInstTable ics = do
 --  tcTrace $ "addInstTable: " ++ show ics
   let
-    -- Change type variable to unique unification variables.
-    freshSubst u iks =
-      -- XXX
-      -- [u ..] is not portable between 64 and 32 bit since it uses
-      -- maxBound::Int which will differ between them.
-      -- XXX Using a function in InstInfo is not ideal.
-      zipWith (\ ik j -> (idKindIdent ik, EUVar j)) iks [u .. 100000000::Int]
-
-    mkInstInfo :: InstDictC -> T (Ident, InstInfo)
-    mkInstInfo (e, iks, ctx, ct, fds) = do
+    mkInstInfo :: InstDictC -> (Ident, InstInfo)
+    mkInstInfo (e, iks, ctx, ct, fds) =
       case (iks, ctx, getApp ct) of
-        ([], [], (c, [EVar i])) -> return (c, InstInfo (M.singleton i e) [] fds)
-        (_,  _,  (c, ts      )) -> return (c, InstInfo M.empty [InstDict e ii] fds)
-          where ii u =
-                  let ctx' = map (subst s) ctx
-                      ts'  = map (subst s) ts
-                      s    = freshSubst u iks
-                  in  (ctx', ts')
-  iis <- mapM mkInstInfo ics
+        ([], [], (c, [EVar i])) -> (c, InstInfo (M.singleton i e) [] fds)
+        (_,  _,  (c, ts      )) ->
+          let n = fromIntegral (length iks)
+              s = zipWith (\ ik j -> (idKindIdent ik, EUVar j)) iks (iterate (+ 1) 0)
+              ctx' = if n == 0 then ctx else map (subst s) ctx
+              ts'  = if n == 0 then ts  else map (subst s) ts
+          in  (c, InstInfo M.empty [InstDict e n ctx' ts'] fds)
+    iis = map mkInstInfo ics
   it <- gets instTable
   putInstTable $ foldr (uncurry $ M.insertWith mergeInstInfo) it iis
 
@@ -619,15 +701,15 @@ sArrow = tArrow
 
 setUVar :: TRef -> EType -> T ()
 setUVar r1 (EUVar r2) | r1 <= r2 = error "setUVar"
-setUVar i t = modify $ \ ts -> ts{ uvarSubst = IM.insert i t (uvarSubst ts) }
+setUVar i t = modify $ \ ts -> ts{ uvarSubst = WM.insert i t (uvarSubst ts) }
 
-getUVar :: Int -> T (Maybe EType)
-getUVar i = gets (IM.lookup i . uvarSubst)
+getUVar :: TRef -> T (Maybe EType)
+getUVar i = gets (WM.lookup i . uvarSubst)
 
 munify :: HasCallStack =>
           SLoc -> Expected -> EType -> T ()
 munify loc (Infer r) b = tSetRefType loc r b
-munify loc (Check a) b = unify loc a b
+munify loc (Check a) b = unify loc b a
 
 -- Expand type synonyms, but keep location info
 expandSynLoc :: EType -> T EType
@@ -654,12 +736,6 @@ expandSyn at = do
     chk _ = impossible
   chk rt
   return rt
-
-expandSynNoChk :: HasCallStack =>
-                  EType -> T EType
-expandSynNoChk t = do
-  syns <- gets synTable
-  return $ expandSyn' syns t
 
 -- Expand with the given synonym table.
 expandSyn' :: HasCallStack =>
@@ -728,7 +804,7 @@ tcErrorTK :: HasCallStack =>
              SLoc -> String -> T ()
 tcErrorTK loc msg = do
   tcm <- gets tcMode
-  tcError loc $ msgTCMode' tcm ++ " error: " ++ msg
+  tcError loc $ msgTCMode' tcm ++ ": " ++ msg
 
 -- For error messages
 msgTCMode :: TCMode -> String
@@ -743,40 +819,60 @@ msgTCMode' TCType = "kind"
 msgTCMode' TCKind = "sort"
 msgTCMode' TCSort = "realm"
 
+-- The convention is  unify loc actual expected.
+-- The original pair is carried along so that a mismatch deep inside
+-- a type is reported in terms of the whole types.
 unify :: HasCallStack =>
          SLoc -> EType -> EType -> T ()
-unify loc a b = unifyR loc a b
+unify loc a b = unifyR loc (a, b) a b
+
+type Orig = (EType, EType)   -- (actual, expected) as given to unify
 
 unifyR :: HasCallStack =>
-          SLoc -> EType -> EType -> T ()
-unifyR _   (EVar x1)    (EVar x2)      | x1 == x2  = return ()
-unifyR loc (EApp f1 a1) (EApp f2 a2)               = do { unifyR loc f1 f2; unifyR loc a1 a2 }
-unifyR loc t1@(EUVar r1) t2@(EUVar r2) | r1 < r2   = unifyVar loc r2 t1   -- always make higher
-                                       | r1 > r2   = unifyVar loc r1 t2   --   TRefs point to lower
-                                       | otherwise = return ()
-unifyR loc (EUVar r1)   t2                         = unifyVar loc r1 t2
-unifyR loc t1           (EUVar r2)                 = unifyVar loc r2 t1
-unifyR loc t1           t2                         = do
+          SLoc -> Orig -> EType -> EType -> T ()
+unifyR _   _ (EVar x1)    (EVar x2)      | x1 == x2  = return ()
+unifyR loc o (EApp f1 a1) (EApp f2 a2)               = do { unifyR loc o f1 f2; unifyR loc o a1 a2 }
+unifyR loc o t1@(EUVar r1) t2@(EUVar r2) | r1 < r2   = unifyVar loc o r2 t1   -- always make higher
+                                         | r1 > r2   = unifyVar loc o r1 t2   --   TRefs point to lower
+                                         | otherwise = return ()
+unifyR loc o (EUVar r1)   t2                         = unifyVar loc o r1 t2
+unifyR loc o t1           (EUVar r2)                 = unifyVar loc o r2 t1
+unifyR loc o t1           t2                         = do
   tcm <- gets tcMode
+  eqs <- gets typeEqTable
   case tcm of
-    -- Defer to constraint solver.
+    -- Defer to constraint solver, unless this is a definite mismatch
+    -- that no given equality could resolve.
     -- XXX needs changing if we have kind equalities.
-    TCExpr -> addEqConstraint loc t1 t2
-    _      -> tcErrorTK loc $ "cannot unify " ++ showExpr t1 ++ " and " ++ showExpr t2
+    TCExpr | not (null eqs) || not (rigidClash t1 t2) -> addEqConstraint loc t1 t2
+    _ -> mismatchError loc o
+
+-- Two types with different rigid heads (or arities) can never unify.
+rigidClash :: EType -> EType -> Bool
+rigidClash t1 t2 =
+  case (getAppM t1, getAppM t2) of
+    (Just (c1, as1), Just (c2, as2)) -> c1 /= c2 || length as1 /= length as2
+    _                                -> False
+
+mismatchError :: HasCallStack => SLoc -> Orig -> T a
+mismatchError loc (actual, expected) = do
+  tcm <- gets tcMode
+  (a, e) <- niceTypes2 actual expected
+  throw $ MhsTypeError loc (msgTCMode' tcm) (showTypeUser a) (showTypeUser e)
 
 unifyVar :: HasCallStack =>
-            SLoc -> TRef -> EType -> T ()
-unifyVar loc r t = do
+            SLoc -> Orig -> TRef -> EType -> T ()
+unifyVar loc o r t = do
   mt <- getUVar r
 --  tcTrace $ "unifyVar: " ++ show (r,t)
   case mt of
-    Nothing -> unifyUnboundVar loc r t
-    Just t' -> unify loc t' t
+    Nothing -> unifyUnboundVar loc o r t
+    Just t' -> unifyR loc o t' t
 
 -- Unify an unbount tyvar r1 with the type at2
 unifyUnboundVar :: HasCallStack =>
-                   SLoc -> TRef -> EType -> T ()
-unifyUnboundVar loc r1 at2@(EUVar r2) = do
+                   SLoc -> Orig -> TRef -> EType -> T ()
+unifyUnboundVar loc o r1 at2@(EUVar r2) = do
   -- We know r1 /= r2
   mt2 <- getUVar r2
   case mt2 of
@@ -787,17 +883,58 @@ unifyUnboundVar loc r1 at2@(EUVar r2) = do
         setUVar r1 at2
       else
         setUVar r2 (EUVar r1)
-    Just t2 -> unify loc (EUVar r1) t2
-unifyUnboundVar loc r1 t2 = do
+    Just t2 -> unifyR loc o (EUVar r1) t2
+unifyUnboundVar loc _ r1 t2 = do
   vs <- getMetaTyVars [t2]
-  if r1 `elem` vs then
-    tcErrorTK loc $ "cyclic " ++ showExpr (EUVar r1) ++ " = " ++ showExpr t2
+  if r1 `elem` vs then do
+    (a, b) <- niceTypes2 (EUVar r1) t2
+    tcError loc $ "occurs check: cannot construct the infinite type: " ++ showTypeUser a ++ " ~ " ++ showTypeUser b
    else
     setUVar r1 t2
 
+-----------------------------------------
+-- Error message support
+
+-- Show a type for the user, with String instead of [Char].
+showTypeUser :: EType -> String
+showTypeUser = sub . showEType
+  where
+    sub ('#' : s) | (_:_, r) <- span isDigit s = sub r    -- drop skolem uniques, a#12 shows as a
+    sub (c : s) = c : sub s
+    sub [] = []
+
+-- Dereference and give unification variables readable names.
+niceTypes :: [EType] -> T [EType]
+niceTypes ts = do
+  ts' <- mapM derefUVar ts
+  let vs = nub (concatMap uvarsOf ts')
+      used = concatMap allVarsExpr ts'
+      names = [ n | n <- map (:[]) ['a'..'z'] ++ [ 't' : show k | k <- [1::Int ..] ], mkIdent n `notElem` used ]
+      sub = zip vs names
+      go (EUVar i) | Just n <- lookup i sub = EVar (mkIdent n)
+      go (EApp f a) = EApp (go f) (go a)
+      go (EForall b iks t) = EForall b iks (go t)
+      go (ESign t k) = ESign (go t) k
+      go t = t
+  return (map go ts')
+
+niceTypes2 :: EType -> EType -> T (EType, EType)
+niceTypes2 a b = do
+  ts <- niceTypes [a, b]
+  case ts of
+    [a', b'] -> return (a', b')
+    _        -> impossible
+
+uvarsOf :: EType -> [TRef]
+uvarsOf (EUVar i) = [i]
+uvarsOf (EApp f a) = uvarsOf f ++ uvarsOf a
+uvarsOf (EForall _ _ t) = uvarsOf t
+uvarsOf (ESign t _) = uvarsOf t
+uvarsOf _ = []
+
 -- Reset unification map
 tcReset :: T ()
-tcReset = modify $ \ ts -> ts{ uvarSubst = IM.empty }
+tcReset = modify $ \ ts -> ts{ uvarSubst = WM.empty }
 
 newUVar :: T EType
 newUVar = EUVar <$> newUniq
@@ -813,21 +950,24 @@ tLookup msg i = do
   env <- gets valueTable
   case stLookup msg i env of
     Right (Entry e s) -> return (setSLocExpr (getSLoc i) e, s)
-    Left            e -> do
-{-
-      tcm <- gets tcMode
-      tcTrace ("TCMode=" ++ show tcm)
-      tcTrace ("Value table:\n" ++ show env)
-      tenv <- gets typeTable
-      tcTrace ("Type table:\n" ++ show tenv)
--}
-      tcError (getSLoc i) e
+    Left            e -> throw e
 
 tLookupV :: HasCallStack =>
            Ident -> T (Expr, EType)
 tLookupV i = do
   tcm <- gets tcMode
-  tLookup (msgTCMode tcm) i
+  env <- gets valueTable
+  let sloc e = setSLocExpr (getSLoc i) e
+  case stLookupST i env of
+    STOne (Entry e s) -> return (sloc e, s)
+    -- If the identifier is ambiguous we use a pretty gruesome hack:
+    -- if there is only one hit that is not a record getter, we use that.
+    -- This allows ordinary functions/methods to have the same name as a
+    -- field, and they will be preferred.
+    STMany es | [Entry e s] <- filter (\ (Entry e' _) -> not (isGetExpr e')) es -> return (sloc e, s)
+    -- StaticPointers: 'static' is a keyword, unless the program has its own.
+    STNone | TCExpr <- tcm, isIdent "static" i -> tLookupV (mkBuiltin (getSLoc i) "_static")
+    _ -> tLookup (msgTCMode tcm) i       -- generate the error normally
 
 tInst :: HasCallStack => Expr -> EType -> T (Expr, EType)
 --tInst ae t | trace ("tInst: " ++ show (ae, t)) False = undefined
@@ -1008,13 +1148,11 @@ tcAddInfix _ = return ()
 tcDefsType :: HasCallStack => [EDef] -> T [EDef]
 tcDefsType ds = withTypeTable $ do
   kindSigs <- getKindSigns ds
-  mapM_ (addTypeKind kindSigs) ds              -- Add the kind of each type to the environment
-  dst <- mapM tcDefType ds                     -- Kind check all top level type expressions
+  iks <- catMaybes <$> mapM (addTypeKind kindSigs) ds  -- Add the kind of each type to the environment
+  dst <- mapM tcDefType ds                             -- Kind check all top level type expressions
 --  vars <- gets uvarSubst
 --  tcTrace $ show vars
-  vt <- gets valueTable
-  let ent (Entry i k) = Entry i <$> zonk k
-      zonk k = mapEType def <$> (derefUVar k >>= expandSyn)
+  let zonk k = mapEType def <$> (derefUVar k >>= expandSyn)
         where def (EUVar _) = kType    -- default kind variables to Type
               def t = t
       derefClass (Class ctx (n, vks) ct ms) = do
@@ -1022,8 +1160,8 @@ tcDefsType ds = withTypeTable $ do
 --        traceM("derefClass: " ++ show (n, vks, vks'))
         pure (Class ctx (n, vks') ct ms)
       derefClass d = pure d
-  vt' <- mapMSymTab ent vt
-  putValueTable vt'
+  -- Only the types added by this module can have unzonked kind variables.
+  mapM_ (\ (i, k) -> zonk k >>= extValQTop i) iks
   mapM derefClass dst    -- make class definition LHSs have correct kinds
 --  tcTrace $ "tcDefType value table:\n" ++ show vt'
 
@@ -1087,19 +1225,20 @@ guessIsKind t =
 
 -- Add symbol a table entry (with kind) for each top level typeish definition.
 -- If there is a kind signature, use it.  If not, use a kind variable.
-addTypeKind :: M.Map EKind -> EDef -> T ()
+addTypeKind :: M.Map EKind -> EDef -> T (Maybe (Ident, EKind))
 addTypeKind kdefs adef = do
   let
     addDef (i, _) = do
       k <- maybe newUVar return $ M.lookup i kdefs
       extValQTop i k
+      return (Just (i, k))
 
   case adef of
     Data    lhs _ _ -> addDef lhs
     Newtype lhs _ _ -> addDef lhs
     Type    lhs _   -> addDef lhs
     Class _ lhs _ _ -> addDef lhs
-    _               -> return ()
+    _               -> return Nothing
 
 -- Add symbols associated with a type.
 addAssocs :: HasCallStack => EDef -> T ()
@@ -1108,20 +1247,22 @@ addAssocs adef = do
   let
     addAssoc ti is = do
       vt <- gets valueTable
-      let val i =
-            case stLookup "" i vt of
+      let val (i, lookupName) =
+            case stLookup "" lookupName vt of
               Right e -> [ValueExport i e]
               _       -> []  -- fields with existential type have no selector
       addAssocTable (qualIdent mn ti) (concatMap val is)
 
-    assocData (Constr _ _ c _ (Left _)) = [c]
-    assocData (Constr _ _ c _ (Right its)) = c : map fst its
+    assocData _ (Constr _ _ c _ (Left _)) = [(c, c)]
+    -- Keep the visible field name, but look up its owner-specific getter.
+    assocData ti (Constr _ _ c _ (Right its)) =
+      (c, c) : [ (f, mkGetName ti f) | (f, _) <- its ]
 
   case adef of
     Data    (i, _) cs _ | not (isMatchDataTypeName i)
-                        -> addAssoc i (nub $ concatMap assocData cs)
-    Newtype (i, _) c  _ -> addAssoc i (assocData c)
-    Class _ (i, _) _ ms -> addAssoc i [ x | Sign ns _ <- ms, m <- ns, x <- [m, mkDefaultMethodId m] ]
+                        -> addAssoc i (nub $ concatMap (assocData i) cs)
+    Newtype (i, _) c  _ -> addAssoc i (assocData i c)
+    Class _ (i, _) _ ms -> addAssoc i [ (x, x) | Sign ns _ <- ms, m <- ns, x <- [m, mkDefaultMethodId m] ]
     _                   -> return ()
 
 -- Add type synonyms to the synonym table, and data/newtype to the data table.
@@ -1143,7 +1284,7 @@ tcDefType def = do
     Type    lhs t          -> withLHS lhs $ \ lhs' -> first              (Type    lhs') <$> tInferTypeT t
     Class   ctx lhs fds ms -> withLHS lhs $ \ lhs' -> cm kConstraint <$> (Class         <$> tcCtx ctx <*> return lhs' <*> mapM tcFD fds <*> mapM tcMethod ms)
     Sign      is t         ->                                            Sign      is   <$> tCheckTypeTImpl QImpl kType t
-    ForImp cc ie i t       ->                                            ForImp cc ie i <$> tCheckTypeTImpl QImpl kType t
+    ForImp cc sf ie i t    ->                                            ForImp cc sf ie i <$> tCheckTypeTImpl QImpl kType t
     Instance ct m e        ->                                            Instance       <$> tCheckTypeTImpl QExpl kConstraint ct <*> return m <*> return e
     Default mc ts          ->                                            Default (Just c) <$> mapM (tcDefault c) ts
                                                                            where c = fromMaybe num mc
@@ -1333,6 +1474,9 @@ expandClass dcls@(Class _ctx (iCls, vks) _fds ms) = do
             vs = replicate n (EVar dummyIdent)
         in  [Eqn vs $ simpleAlts e]
       dDflts = concatMap mkDflt meths
+  case map fst mdflts \\ [ i | Sign is _ <- meths, i <- is ] of  -- defaults without a signature
+    i:_ -> tcError (getSLoc i) $ "missing method signature: " ++ showIdent i
+    _ -> return ()
   return $ dcls : dDflts
 expandClass d = return [d]
 
@@ -1408,50 +1552,84 @@ splitContext act =
         (iks, ctxs, ct') -> (iks, ctx : ctxs, ct')
     _ -> ([], [], act)
 
+-- Convert a Set of Classes to a list while expanding synonyms
+expandTup :: EType -> T [EType]
+expandTup t = do
+  u <- expandSyn t
+  case getExprTuple u of
+    Just xs -> concat <$> mapM expandTup xs
+    Nothing -> pure [u]
+
 -- expandInst runs when all kind checking has been done, but no value checking.
 -- So any generated type expressions must be kind correct and fully qualified,
 -- whereas value expressions do not.
 expandInst :: EDef -> T [EDef]
 expandInst dinst@(Instance act bs extra) = do
-  (vks, ctx, cc) <- splitContext <$> expandSyn act
-  let loc = getSLoc act
-      qiCls = getAppCon cc
-      iInst = mkInstId loc cc
---  tcTrace ("expandInst " ++ show iInst)
---  (e, _) <- tLookupV iCls
-  ct <- gets classTable
---  let qiCls = getAppCon e
-  (ClassInfo _ supers _ mits fds) <-
-    case M.lookup qiCls ct of
-      Nothing -> tcError loc $ "not a class " ++ showIdent qiCls
-      Just x -> return x
-  let signs = [ (i, t) | Sign is t <- bs, i <- is ]
-      addSign i e = maybe e (ESign e) $ lookup i signs
-      clsMdl = qualOf qiCls                   -- get class's module name
-      ies = [(i, addSign i $ ELam loc qs) | Fcn i qs <- bs]
-      meth (i, t) = fromMaybe (mkDefault i t) $ lookup i ies
-      meths = map meth mits
-      sups = map (const (EVar $ mkIdentSLoc loc dictPrefixDollar)) supers
-      args = sups ++ meths
-      instBind (Fcn i _) = isJust $ lookup i mits
-      instBind (Sign is _) = all (\ i -> isJust $ lookup i mits) is
-      instBind _ = False
-      -- When the method type has nested quantifiers the type checker cannot handle
-      --  m = mDflt
-      -- so we eta expand the definition t
-      --  m $1 ... = mDflt $1 ...
-      mkDefault i t = ELam loc [Eqn vs $ simpleAlts $ eApps (EVar dfltId) vs]
-        where dfltId = setSLocIdent loc $ mkDefaultMethodId $ qualIdent clsMdl i
-              vs = [EVar $ mkIdentSLoc loc $ "$" ++ show k | k <- [0 .. countArrows t - 1] ]
-  case filter (not . instBind) bs of
-    [] -> return ()
-    b:_ -> tcError (getSLoc b) "superflous instance binding"
+  (vks, ctx, uccs) <- splitContext <$> expandSyn act
+  ccs <- expandTup uccs
+  (instBinds, defs) <- unzip <$> forM ccs (\ cc -> do
+    let loc = getSLoc act
+        (qiCls, clsArgs) = getApp cc
+        iInst = mkInstId loc cc
+--    tcTrace ("expandInst " ++ show iInst)
+--    (e, _) <- tLookupV iCls
+    ct <- gets classTable
+--    let qiCls = getAppCon e
 
-  let body = eEqns [] $ eLetB extra $ eApps (EVar $ mkClassConstructor qiCls) args
-      bind = Fcn iInst body
-      sign = Sign [iInst] $ eForall vks $ addConstraints ctx cc
-  addInstTable [(EVar iInst, vks, ctx, cc, fds)]
-  return [dinst, sign, bind]
+    -- Lookup known class: supers => _ | fds where mits
+    (ClassInfo clsVks supers _ mits fds) <-
+      case M.lookup qiCls ct of
+        Nothing -> tcError loc $ "not a class " ++ showIdent qiCls
+        Just x -> return x
+
+    let lbs = filter ((0 /=) . instBind) bs
+        signs = [ (i, t) | Sign is t <- lbs, i <- is ]
+        addSign i e = maybe e (ESign e) $ lookup i signs
+        clsMdl = qualOf qiCls                   -- get class's module name
+        ies = [(i, addSign i $ ELam loc qs) | Fcn i qs <- lbs]
+        meth (i, t) = fromMaybe (mkDefault i t) $ lookup i ies
+        meths = map meth mits
+        sups = map (const (EVar $ mkIdentSLoc loc dictPrefixDollar)) supers
+        args = sups ++ meths
+        lengthMaybe :: Maybe EType -> Int
+        lengthMaybe Just{} = 1
+        lengthMaybe Nothing = 0
+        instBind (Fcn i _) = lengthMaybe $ lookup i mits
+        instBind (Sign is _) = sum ((\ i -> lengthMaybe $ lookup i mits) <$> is)
+        instBind _ = 0
+        -- When the method type has nested quantifiers the type checker cannot handle
+        --  m = mDflt
+        -- so we eta expand the definition t
+        --  m $1 ... = mDflt @t1 ... @tn $1 ...
+        -- Passing the instance head types explicitly allows ambiguous default methods
+        -- (where the class parameters do not all appear in the method type).
+        mkDefault i t = ELam loc [Eqn vs $ simpleAlts $ eApps (EVar dfltId) (targs ++ vs)]
+          where dfltId = setSLocIdent loc $ mkDefaultMethodId $ qualIdent clsMdl i
+                targs = zipWith (\ (IdKind _ k) a -> ETypeArg (EQVar a k)) clsVks clsArgs
+                vs = [EVar $ mkIdentSLoc loc $ "$" ++ show k | k <- [0 .. countArrows t - 1] ]
+
+    let body = eEqns [] $ eLetB extra $ eApps (EVar $ mkClassConstructor qiCls) args
+        bind = Fcn iInst body
+        sign = Sign [iInst] $ eForall vks $ addConstraints ctx cc
+    addInstTable [(EVar iInst, vks, ctx, cc, fds)]
+    return (instBind, [sign, bind])
+    )
+
+  let instBindSum = foldr (\ f b x -> f x + b x) (const 0) instBinds
+  case filter ((1 /=) . instBindSum) bs of
+    [] -> return ()
+    b:_ -> tcError (getSLoc b) (if instBindSum b < 1
+      then "superflous instance binding"
+      else "ambiguous instance binding"
+      )
+
+{-
+  if qiCls == identDataTypeableTypeable then
+    trace ("instance Typeable ignored"
+    return []
+   else
+-}
+  return (dinst : concat defs)
 
 expandInst d = return [d]
 
@@ -1525,15 +1703,28 @@ tInferDefs fcns = do
         tc (Pattern (i,_) _ _) _ = tcError (getSLoc i) "Cannot infer recursive pattern synonym types"
         tc _ _ = impossible
     zipWithM_ tc fcns xts
+  -- Solve constraints and default ambiguous type variables (not appearing
+  -- in the inferred types or multi-parameter constraints).
+  _ <- solveConstraints
+  xtsVs <- getMetaTyVars (map snd xts)
+  cs <- mapM (derefUVar . snd) =<< gets constraints
+  let mptcVs = metaTvs [ c | c <- cs, maybe True ((/= 1) . length . snd) (getAppM c) ]
+      ambigVs = (metaTvs cs \\ xtsVs) \\ mptcVs
+  mapM_ defaultOneTyVar ambigVs
   -- Get the unsolved constraints
   ctx <- getUnsolved
   -- For each definition, quantify over the free meta variables, and include
-  -- context mentioning them.
-  let genTop :: (Ident, EType) -> T EDef
+  -- context mentioning them (transitively).
+  let closeCtx vs = go vs ctx []
+        where go cur rest acc =
+                case partition (\ c -> not (null (cur `intersect` metaTvs [c]))) rest of
+                  ([], _)     -> acc
+                  (hit, rem') -> go (cur `union` metaTvs hit) rem' (acc ++ hit)
+      genTop :: (Ident, EType) -> T EDef
       genTop (i, t) = do
         t' <- derefUVar t
         let vs = metaTvs [t']
-            ctx' = filter (\ c -> not (null (vs `intersect` metaTvs [c]))) ctx
+            ctx' = closeCtx vs
             t'' = addConstraints ctx' t'
             vs' = metaTvs [t'']
         t''' <- quantify vs' t''
@@ -1548,7 +1739,29 @@ getUnsolved = do
   ctx <- gets (map snd . constraints)
   ctx' <- mapM derefUVar ctx
   putConstraints []
-  return $ nubBy eqEType ctx'
+  pruneSuperClasses ctx'
+
+-- Deduplicate constraints and drop any constraint entailed as a proper
+-- transitive superclass of another kept constraint.  Mostly to keep inferred
+-- types neat (e.g., Fractional a rather than (Fractional a, Num a)), with
+-- little runtime impact.
+pruneSuperClasses :: [EConstraint] -> T [EConstraint]
+pruneSuperClasses cs0 =
+  case nubBy eqEType cs0 of
+    cs@(_:_:_) -> do
+      let properSupers c = do
+            es <- expandDict (EVar dummyIdent) c
+            return [ cc | (_, [], [], cc, _) <- es, not (eqEType cc c) ]
+      csups <- mapM (\ c -> (\ sups -> (c, sups)) <$> properSupers c) cs
+      let keep [] = []
+          keep ((c, sups):rest) =
+            let rest' = keep rest
+            in  if any (any (eqEType c) . snd) rest' then
+                  rest'
+                else
+                  (c, sups) : filter (\ (c', _) -> not (any (eqEType c') sups)) rest'
+      return $ map fst (keep csups)
+    cs -> return cs
 
 addValueType :: EDef -> T ()
 addValueType adef = do
@@ -1576,6 +1789,12 @@ addValueType adef = do
       let
         cti = [ (qualIdent mn c, either length length ets + if null ctx then 0 else 1) | Constr _ ctx c _ ets <- cs ]
         tret = tApps (qualIdent mn tycon) (map tVarK vks)
+      -- The runtime encoding of data limits these, see MicroHs.EncodeData.
+      when (length cs > maxConstructors) $
+        tcError (getSLoc tycon) $ "too many constructors, " ++ show (length cs) ++ ", the maximum is " ++ show maxConstructors
+      sequence_ [ tcError (getSLoc c) $ "too many fields, " ++ show n ++ ", the maximum is " ++ show maxFields
+                | (c, n) <- cti, n > maxFields ]
+      let
         addCon (Constr evks ectx c _ ets) = do
           let ts = either id (map snd) ets
               cty = EForall QExpl vks $ EForall QExpl evks $ addConstraints ectx $ foldr (tArrow . snd) tret ts
@@ -1590,7 +1809,7 @@ addValueType adef = do
         fs = either (const []) (map fst) ets
       extValETop c (EForall QExpl vks $ EForall QExpl [] $ tArrow t tret) (ECon $ ConNew (qualIdent mn c) fs)
       addConFields tycon con
-    ForImp _ _ i t -> extValQTop i t
+    ForImp _ _ _ i t -> extValQTop i t
     Class ctx (i, vks) fds ms -> addValueClass ctx i vks fds ms
     _ -> return ()
 
@@ -1661,10 +1880,11 @@ tcDefValue adef =
       mn <- gets moduleName
 --      tcTrace $ "tcDefValue: " ++ showIdent i ++ " done"
       return $ Fcn (qualIdent' mn i) teqns
-    ForImp cc ie i t -> do
+    ForImp cc sf ie i t -> do
       mn <- gets moduleName
-      t' <- withNewtypeAsSyns (expandSynLoc t)
-      pure $ ForImp cc ie (qualIdent' mn i) t'
+      -- Keep the newtypes for C types, see cNewtypes.
+      t' <- withSomeNewtypesAsSyns ((`notElem` map fst cNewtypes) . unIdent) (expandSynLoc t)
+      pure $ ForImp cc sf ie (qualIdent' mn i) t'
     -- Check that a foreign export match the declaration type.
     -- In most cases the types will be the same, but the declaration can be overloaded
     -- so we need to ensure that it is compatible with the export definition.
@@ -1770,7 +1990,7 @@ instance Show Expected where
   show (Check t) = "(Check " ++ showExpr t ++ ")"
 -}
 instance Pretty Expected where
-  pPrintPrec l _ (Infer r) = parens $ text "Infer" <+> pPrint0 l r
+  pPrintPrec _ _ (Infer r) = parens $ text "Infer" <+> text (show r)
   pPrintPrec l _ (Check t) = parens $ text "Check" <+> pPrint0 l t
 
 
@@ -1805,7 +2025,7 @@ tGetRefType :: HasCallStack =>
                TRef -> T EType
 tGetRefType ref = do
   m <- gets uvarSubst
-  case IM.lookup ref m of
+  case WM.lookup ref m of
     Nothing -> return (EUVar ref)
     Just t  -> return t
 
@@ -1814,8 +2034,8 @@ tSetRefType :: HasCallStack =>
                SLoc -> TRef -> EType -> T ()
 tSetRefType loc ref t = do
   m <- gets uvarSubst
-  case IM.lookup ref m of
-    Nothing -> putUvarSubst (IM.insert ref t m)
+  case WM.lookup ref m of
+    Nothing -> putUvarSubst (WM.insert ref t m)
     Just tt -> unify loc tt t
 
 -- Get the type of an already set Expected
@@ -1825,7 +2045,11 @@ tGetExpType (Infer r) = tGetRefType r
 
 tcExpr :: HasCallStack =>
           Expected -> Expr -> T Expr
-tcExpr mt ae = tcExprR mt ae {-do
+tcExpr mt ae =
+  case ae of
+    -- Only literals are needed in the context, for "arising from the literal".
+    ELit _ _ -> tcExprR mt ae
+    _        -> tcExprR mt ae {-do
   tcTrace ("tcExpr enter: mt=" ++ show mt ++ " ae=" ++ showExpr ae)
   r <- tcExprR mt ae
   tcTrace ("tcExpr exit: " ++ showExpr r)
@@ -1860,20 +2084,7 @@ tcExprR mt ae =
     EQVar e t ->  -- already resolved, just instantiate
              instSigma loc e t mt
 
-    EApp f e ->
-      case f of
-        -- If we have parsed a e.lbl as a record select,
-        -- but it turns out that the lbl is not a label,
-        -- then we rejig the expression into function compositions,
-        -- i.e., e . lbl.
-        ESelect is@(lbl:_) -> do
-          b <- isLabel lbl
-          if b then
-            tcExprAp mt ae []
-           else
-            --trace ("convert to . " ++ show (f, e)) $
-            tcExpr mt (EOper e $ map (\ i -> (mkIdentSLoc (getSLoc i) ".", EVar i)) is)
-        _ -> tcExprAp mt ae []
+    EApp _ _ -> tcExprAp mt ae []
 
     EOper e ies -> tcOper e ies >>= tcExpr mt
     ELam _ qs -> tcExprLam mt loc qs
@@ -1940,10 +2151,13 @@ tcExprR mt ae =
         _ -> impossible
     ECase a arms -> do
       -- XXX should look more like EIf
-      (ea, ta) <- tInferExpr a
+      -- Solve the scrutinee's constraints before checking the arms.
+      -- Solving can refine its type (e.g., HasField for r.f), and a
+      -- GADT pattern needs the refined type for its given equalities.
+      ((ea, ta), bs) <- solveLocalConstraints $ tInferExpr a
       tt <- tGetExpType mt
       earms <- mapM (tcArm tt ta) arms
-      return (ECase ea earms)
+      return (ECase (eLetB (eBinds bs) ea) earms)
     ELet bs a -> tcBinds bs $ \ ebs -> do { ea <- tcExpr mt a; return (ELet ebs ea) }
     ETuple es ->
       case unTuple mt of
@@ -2024,6 +2238,7 @@ tcExprR mt ae =
           es' <- mapM (tCheckExpr te) es
           return (EListish (LList es'))
     EListish (LCompr eret ass) -> do
+      tr <- newUVar
       let
         doStmts :: [EStmt] -> [EStmt] -> T ([EStmt], Typed Expr)
         doStmts rss xs =
@@ -2036,7 +2251,7 @@ tcExprR mt ae =
                 SBind p a -> do
                   v <- newUVar
                   ea <- tCheckExprAndSolve (tApp (tList loc) v) a
-                  tCheckPatC v p $ \ ep -> doStmts (SBind ep ea : rss) ss
+                  tCheckPatC tr v p $ \ ep -> doStmts (SBind ep ea : rss) ss
                 SThen a -> do
                   ea <- tCheckExprAndSolve (tBool (getSLoc a)) a
                   doStmts (SThen ea : rss) ss
@@ -2046,8 +2261,7 @@ tcExprR mt ae =
                 SRec _ ->
                   tcError (getSLoc as) "rec not allowed"
       (rss, (ea, ta)) <- doStmts [] ass
-      let
-        tr = tApp (tList loc) ta
+      unify loc tr (tApp (tList loc) ta)
       munify loc mt tr
       return (EListish (LCompr ea rss))
     EListish (LFrom       e)        -> tcExpr mt (enumCall loc "From" [e])
@@ -2055,28 +2269,38 @@ tcExprR mt ae =
     EListish (LFromThen   e1 e2)    -> tcExpr mt (enumCall loc "FromThen" [e1,e2])
     EListish (LFromThenTo e1 e2 e3) -> tcExpr mt (enumCall loc "FromThenTo" [e1,e2,e3])
     ESign e t -> do
-{-
-      -- As a hack, translate 'e :: T' to 'let s$999 :: T; s$999 = e in s$999'
-      -- This will ensure that dictinaries are inserted in the right place.
-      i <- newIdent (getSLoc e) "s"
-      tcExpr mt $ ELet [Sign [i] t, Fcn i $ eEqns [] e] (EVar i)
--}
-      -- XXX wrong for kind signatures
-      t' <- withTypeTable $ tCheckTypeTImpl QImpl kType t >>= expandSyn
-      case splitContext t' of
-        -- No context, handle this without a 'let' to avoid bloat.
-        ([], [], _) -> do
-          e' <- instSigma loc e t' mt
-          tCheckExpr t' e'
+      tcm <- gets tcMode
+      case tcm of
+        TCType -> do
+          -- A kind signature `t :: k` at the type level (e.g. the empty
+          -- constraint `() :: Constraint`): check the kind, then the
+          -- type against it.
+          k' <- tcKind (Check sKind) t
+          e' <- tCheckTypeT k' e
+          munify loc mt k'
+          return (ESign e' k')
         _ -> do
-          -- We have a forall/context.  As a hack, translate 'e :: T' to
-          -- let s$999 :: T; s$999 = e in s$999
+{-
+          -- As a hack, translate 'e :: T' to 'let s$999 :: T; s$999 = e in s$999'
           -- This will ensure that dictinaries are inserted in the right place.
-          -- XXX Maybe it would be better to have this as part of the code above?
-          -- Or maybe do this rewrite all the time?
           i <- newIdent (getSLoc e) "s"
-          let et = ELet [Sign [i] t, Fcn i $ eEqns [] e] (EVar i)
-          tcExpr mt et
+          tcExpr mt $ ELet [Sign [i] t, Fcn i $ eEqns [] e] (EVar i)
+-}
+          t' <- withTypeTable $ tCheckTypeTImpl QImpl kType t >>= expandSyn
+          case splitContext t' of
+            -- No context, handle this without a 'let' to avoid bloat.
+            ([], [], _) -> do
+              e' <- instSigma loc e t' mt
+              tCheckExpr t' e'
+            _ -> do
+              -- We have a forall/context.  As a hack, translate 'e :: T' to
+              -- let s$999 :: T; s$999 = e in s$999
+              -- This will ensure that dictinaries are inserted in the right place.
+              -- XXX Maybe it would be better to have this as part of the code above?
+              -- Or maybe do this rewrite all the time?
+              i <- newIdent (getSLoc e) "s"
+              let et = ELet [Sign [i] t, Fcn i $ eEqns [] e] (EVar i)
+              tcExpr mt et
 
     -- Only happens in type&kind checking mode.
     EForall b vks t ->
@@ -2095,7 +2319,7 @@ tcExprR mt ae =
             -- traceM ("useCase " ++ show (ae, useCase))
             case useCase of
               Nothing -> tcExpr mt $ foldr eSetFields e ises
-              Just cs -> tcExpr mt $ dsUpdateCase cs e ies
+              Just qd -> tcExpr mt =<< dsUpdateCase qd e ies
            else
             tcExpr mt $ foldr eSetFields e ises
         Just c  -> tcExpr mt =<< dsRecCon unsetField c e ises
@@ -2116,18 +2340,18 @@ tcExprR mt ae =
 --  * expected type known and "bad"
 --  * type of scrutinee is "bad"
 --  * the updated labels are not unique and all construct a "bad" type
-needDsCase :: Expected -> [Ident] -> Expr -> T (Maybe [Constr])
+needDsCase :: Expected -> [Ident] -> Expr -> T (Maybe (Ident, EDef))
 needDsCase ex lbls ae =
   case ex of
     Infer _ -> need ae
     Check t -> liftA2 (<|>) (needT t) (need ae)
   where
-    need :: Expr -> T (Maybe [Constr])
+    need :: Expr -> T (Maybe (Ident, EDef))
     need e = liftA2 (<|>)
                ((needT . snd) =<< noEffect (tInferExpr e))   -- try figuring out the type
                (asum <$> mapM needL lbls)
     -- Does the type need a case ?
-    needT :: EType -> T (Maybe [Constr])
+    needT :: EType -> T (Maybe (Ident, EDef))
     needT at = do
       t <- expandSyn at
       case getAppM t of
@@ -2135,16 +2359,20 @@ needDsCase ex lbls ae =
         Just (i, ts) -> do
           dt <- gets dataTable
           case M.lookup i dt of
-            Just (Data _ cs _)   -> return $ if not (null ts) || any needC cs then Just cs  else Nothing
-            Just (Newtype _ c _) -> return $ if not (null ts) ||     needC c  then Just [c] else Nothing
+            Just d@(Data _ cs _)   -> return $ if not (null ts) || any needC cs then Just (i, d)  else Nothing
+            Just d@(Newtype _ c _) -> return $ if not (null ts) ||     needC c  then Just (i, d) else Nothing
             _ -> return Nothing        -- we don't know which type it is
     -- Does a constructor need a case?
+    -- Large records (see largeRecordFieldLimit in MicroHs.Deriving)
+    -- always use case desugaring for updates, since no SetField
+    -- instance is generated for them. The threshold has to match the
+    -- deriving cutoff.
     needC :: Constr -> Bool
     needC (Constr _ _ _ _ (Left _)) = False
-    needC (Constr vs _ _ _ (Right fs)) = not (null vs) || any (isForall . snd . snd) fs
+    needC (Constr vs _ _ _ (Right fs)) = not (null vs) || length fs > largeRecordFieldLimit || any (isForall . snd . snd) fs
       where isForall (EForall _ _ _) = True
             isForall _ = False
-    needL :: Ident -> T (Maybe [Constr])
+    needL :: Ident -> T (Maybe (Ident, EDef))
     needL lbl = do
       vt <- gets valueTable
       case stLookupGlbUnqMany lbl vt of
@@ -2153,14 +2381,42 @@ needDsCase ex lbls ae =
         _ -> return Nothing
 
 -- Do a record update using case.
-dsUpdateCase :: [Constr] -> Expr -> [(Ident, Expr)] -> Expr
-dsUpdateCase cs e ies = chkUsed $ ECase e $ map mkArm cs
+-- The constructors are emitted fully qualified, together with their
+-- types, so updates typecheck even when the constructor itself is not
+-- in scope (e.g. the type was imported without its constructors).
+dsUpdateCase :: (Ident, EDef) -> Expr -> [(Ident, Expr)] -> T Expr
+dsUpdateCase (qi, ddef) e ies = chkUsed . ECase e <$> mapM mkArm cs
   where
     loc = getSLoc e
-    mkArm (Constr _ _ _ _ (Left _)) = (x, oneAlt x) where x = EVar $ mkIdentSLoc loc "x"
-    mkArm (Constr _ _ c _ (Right fs)) = (eApps (EVar c) xs, oneAlt $ eApps (EVar c) (zipWith fld xs fs))
-      where xs = [ EVar $ mkIdentSLoc loc $ "x$" ++ show i | i <- [1..length fs] ]
-            fld x (i, _) = fromMaybe x $ lookup i ies
+    defMn = qualOf qi
+    (vks, cs, isNew) =
+      case ddef of
+        Data (_, vks') cs' _   -> (vks', cs', False)
+        Newtype (_, vks') c' _ -> (vks', [c'], True)
+        _                      -> impossiblePP ddef
+    tret = tApps qi (map tVarK vks)
+    cti = [ (qualIdent defMn c, either length length ets + if null ctx then 0 else 1) | Constr _ ctx c _ ets <- cs ]
+    -- A constructor without all the updated fields has no result in the
+    -- updated type (it may differ from the input type), so as in Haskell
+    -- it is a run-time error rather than an identity arm.
+    updErr = eAppI (mkBuiltin loc "error")
+                   (ELit loc (LStr $ "No match in record update: " ++ unwords (map unIdent (nub (map fst ies)))))
+    mkArm (Constr evks ectx c _ ets) = do
+      let qc = qualIdent defMn c
+          fs = either (const []) (map fst) ets
+          ts = either id (map snd) ets
+          con | isNew     = ECon $ ConNew qc fs
+              | otherwise = ECon $ ConData cti qc fs
+          -- The constructor's polymorphic type, expanded as in extValETop,
+          -- so pattern checking needs no valueTable entry for it and any
+          -- type synonyms (e.g. String = [Char]) are already expanded.
+          cty = EForall QExpl vks $ EForall QExpl evks $ addConstraints ectx $ foldr (tArrow . snd) tret ts
+      cty' <- expandSyn cty
+      let qcon = EQVar con cty'
+          xs = [ EVar $ mkIdentSLoc loc $ "x$" ++ show i | i <- [1..length ts] ]
+          fld x i = fromMaybe x $ lookup i ies
+          hasAll = all ((`elem` fs) . fst) ies
+      return (eApps qcon xs, oneAlt $ if hasAll then eApps qcon (zipWith fld xs fs) else updErr)
     chkUsed a = case map fst ies \\ [ f | Constr _ _ _ _ (Right fs) <- cs, (f, _) <- fs ] of
                   [] -> a
                   f:_ -> errorMessage loc $ "Unknown field " ++ show f
@@ -2181,15 +2437,21 @@ isLabel :: Ident -> T Bool
 isLabel i = do
   env <- gets valueTable
   case stLookup "" i env of
-    Left _ -> return True
-    Right (Entry (EVar g) t) ->
-      return $ isInfixOf "get$." (unIdent g) || countArrows t == 0
-    Right _ -> undefined -- return True
+    Left _ -> return True  --
+    Right (Entry e t) ->
+      return $ isGetExpr e || countArrows t == 0
+
+isGetExpr :: Expr -> Bool
+isGetExpr (EVar g) = (getPrefix ++ ".") `isInfixOf` unIdent g
+isGetExpr _ = False
 
 tcExprAp :: HasCallStack =>
             Expected -> Expr -> [Expr] -> T Expr
 --tcExprAp _ ae args | trace ("tcExprAp: " ++ show (ae, args)) False = undefined
 tcExprAp mt ae args = do
+  let rest = do
+        (f, t) <- tInferExpr ae
+        tcExprApFn mt f t args
   case ae of
     EApp f a -> tcExprAp mt f (a : args)
     EParen f -> tcExprAp mt f args
@@ -2213,9 +2475,23 @@ tcExprAp mt ae args = do
                _ -> tcExprApFn mt fn t' args
     EQVar f t ->  -- already resolved
       tcExprApFn mt f t args
-    _ -> do
-      (f, t) <- tInferExpr ae
-      tcExprApFn mt f t args
+
+    ESelect is@(lbl:_) | (e:args') <- args -> do
+      -- If we have parsed a e.lbl as a record select,
+      -- but it turns out that the lbl is not a label,
+      -- then we rejig the expression into function compositions,
+      -- i.e., e . lbl.
+      -- This is dodgy, since it will already have been parsed with
+      -- the wrong fixity.
+      b <- isLabel lbl
+      if b then
+        rest
+       else
+        let eoper = EOper e $ map (\ i -> (mkIdentSLoc (getSLoc i) ".", EVar i)) is
+        in  --trace ("convert " ++ show (EApp ae e) ++ " to " ++ show eoper) $
+            tcExprAp mt eoper args'
+
+    _ -> rest
 
 data AnArg = ArgExpr Expr EType | ArgCtx EConstraint
 --  deriving Show
@@ -2273,7 +2549,7 @@ tcExprApFn mt fn atfn aargs = do
         -- have more type information.  See tests/Eq1.hs.
         -- But instSigma may transform the input expression, so we have to be careful.
         let etmp = EUVar ugly
-            ugly = -1::Int
+            ugly = maxBound :: Word
         etmp' <- instSigma loc etmp rt mt
 
         let arg (ArgExpr e t) = do
@@ -2306,6 +2582,13 @@ failureFree (ELazy True _) = return True
 failureFree (ELazy False p) = failureFree p
 failureFree (EViewPat _ p) = failureFree p
 failureFree (EParen p) = failureFree p
+failureFree (EUpdate c fs) = do          -- record pattern, e.g. C { f = p, .. }
+  b <- failureFreeAp [] c
+  bs <- mapM fieldFree fs
+  return (b && and bs)
+  where fieldFree (EField _ p) = failureFree p
+        fieldFree (EFieldPun _) = return True
+        fieldFree EFieldWild = return True
 failureFree _ = return False
 
 failureFreeAp :: [Bool] -> EPat -> T Bool
@@ -2381,7 +2664,7 @@ patBindPrefix :: String
 patBindPrefix = "pb"
 
 isPatBindVar :: Ident -> Bool
-isPatBindVar = isPrefixOf (patBindPrefix ++ uniqIdentSep) . unIdent
+isPatBindVar = isPrefixIdent (patBindPrefix ++ uniqIdentSep)
 
 getAts :: EPat -> ([Ident], EPat)
 getAts (EAt x p) = (x:xs, p') where (xs, p') = getAts p
@@ -2420,6 +2703,9 @@ dsEFields apat =
     EViewPat e p -> EViewPat e <$> dsEFields p
     ELazy z p -> ELazy z <$> dsEFields p
     ECon _ -> return apat
+    -- Record-update scrutinee patterns from dsUpdateCase carry their
+    -- constructor and type explicitly; nothing to expand.
+    EQVar _ _ -> return apat
     EUpdate c fs -> EUpdate c . concat <$> mapM (dsEField fs c) fs
     EParen p -> dsEFields p
     ENegApp _ -> return apat
@@ -2505,9 +2791,18 @@ tcLSect (EOper e ies) op = do
   e' <- tcOper e (ies ++ [(op, x)])
   case e' of
     EApp f x' | x' `eqExpr` x -> return f
-    _                         -> tcError loc "Bad section fixity"
-tcLSect e op =
-  return (EApp (EVar op) e)
+    _                         -> badSectionFixity loc
+tcLSect e op | greedyExpr e = badSectionFixity (getSLoc op)
+             | otherwise    = return (EApp (EVar op) e)
+
+-- These construct have a greedy parser and cannot be in a left section
+greedyExpr :: Expr -> Bool
+greedyExpr (ELam _ _) = True
+greedyExpr (ECase _ _) = True
+greedyExpr (ELet _ _) = True
+greedyExpr (EIf _ _ _) = True
+greedyExpr (EDo _ _) = True
+greedyExpr _ = False
 
 tcRSect :: Ident -> Expr -> T Expr
 tcRSect op (EOper e ies) = do
@@ -2516,10 +2811,13 @@ tcRSect op (EOper e ies) = do
   e' <- tcOper x ((op, e):ies)
   case e' of
     EApp (EApp _ x') _ | x `eqExpr` x' -> return (eLam [x] e')
-    _                                  -> tcError loc "Bad section fixity"
+    _                                  -> badSectionFixity loc
 tcRSect op e = do
   let x = eVarI (getSLoc op) "$x"
   return (eLam [x] (EApp (EApp (EVar op) x) e))
+
+badSectionFixity :: SLoc -> T a
+badSectionFixity loc = tcError loc "Bad section fixity"
 
 unArrow :: HasCallStack =>
            SLoc -> EType -> T (EType, EType)
@@ -2643,7 +2941,7 @@ tcPats at pps ta =
         p:ps -> do
           (tp, tr) <- unArrow (getSLoc p) at'
           -- tCheckPatC dicts used in tcAlt solve
-          tCheckPatC tp p $ \ p' -> tcPats tr ps $ \ t' ps' -> ta t' (p' : ps')
+          tCheckPatC tr tp p $ \ p' -> tcPats tr ps $ \ t' ps' -> ta t' (p' : ps')
         [] -> ta at' []   -- base case, no more arguments, explicit or implicit
 
 
@@ -2657,34 +2955,35 @@ tcAlts t (EAlts alts bs) =
 
 tcAlt :: HasCallStack => EType -> EAlt -> T EAlt
 --tcAlt t (_, rhs) | trace ("tcAlt: " ++ showExpr rhs ++ " :: " ++ showEType t) False = undefined
-tcAlt t (ss, rhs) = tcGuards ss $ \ ss' -> do
+tcAlt t (ss, rhs) = tcGuards t ss $ \ ss' -> do
   rhs' <- tCheckExprAndSolve t rhs
   return (ss', rhs')
 
-tcGuards :: [EStmt] -> ([EStmt] -> T EAlt) -> T EAlt
-tcGuards [] ta = ta []
-tcGuards (s:ss) ta = tcGuard s $ \ rs -> tcGuards ss $ \ rss -> ta (rs:rss)
+tcGuards :: EType -> [EStmt] -> ([EStmt] -> T EAlt) -> T EAlt
+tcGuards _ [] ta = ta []
+tcGuards t (s:ss) ta = tcGuard t s $ \ rs -> tcGuards t ss $ \ rss -> ta (rs:rss)
 
-tcGuard :: EStmt -> (EStmt -> T EAlt) -> T EAlt
-tcGuard (SBind p e) ta = do
+-- The EType is the type of the alternative's right hand side.
+tcGuard :: EType -> EStmt -> (EStmt -> T EAlt) -> T EAlt
+tcGuard t (SBind p e) ta = do
   --traceM ("tcGuard: " ++ show p ++ " <- " ++ show e)
   ((e', tt), bs) <- solveLocalConstraints $ tInferExpr e
   let e'' = eLetB (eBinds bs) e'
   -- tCheckPatC dicts used in solving in tcAlt
-  tCheckPatC tt p $ \ p' -> ta (SBind p' e'')
-tcGuard (SThen e) ta = do
+  tCheckPatC t tt p $ \ p' -> ta (SBind p' e'')
+tcGuard _ (SThen e) ta = do
   e' <- tCheckExprAndSolve (tBool (getSLoc e)) e
   ta (SThen e')
 -- XXX do we have solves
-tcGuard (SLet bs) ta = tcBinds bs $ \ bs' -> ta (SLet bs')
-tcGuard (SRec ss) _ = tcError (getSLoc ss) "rec not allowed"
+tcGuard _ (SLet bs) ta = tcBinds bs $ \ bs' -> ta (SLet bs')
+tcGuard _ (SRec ss) _ = tcError (getSLoc ss) "rec not allowed"
 
 tcArm :: EType -> EType -> ECaseArm -> T ECaseArm
 tcArm t tpat arm =
   case arm of
     -- The dicts introduced by tCheckPatC are
     -- used in the tCheckExprAndSolve in tcAlt.
-    (p, alts) -> tCheckPatC tpat p $ \ pp -> do
+    (p, alts) -> tCheckPatC t tpat p $ \ pp -> do
       alts' <- tcAlts t alts
       return (pp, alts')
 
@@ -2721,23 +3020,35 @@ subsCheck loc exp1 sigma1 sigma2 = do -- Rule DEEP-SKOL
     tcErrorTK loc "Subsumption check failed"
   return exp1'
 
-tCheckPatC :: forall a . EType -> EPat -> (EPat -> T a) -> T a
-tCheckPatC t p@(EVar v) ta | not (isConIdent v) = do  -- simple special case
+-- The first EType is the type of the context of the pattern match, e.g., the result type of a case.
+-- Existential type variables bound by the pattern must not escape into it,
+-- nor into the pattern type, nor into the types of the variables in the environment.
+tCheckPatC :: forall a . EType -> EType -> EPat -> (EPat -> T a) -> T a
+tCheckPatC _ t p@(EVar v) ta | not (isConIdent v) = do  -- simple special case
   withExtVals [(v, t)] $ ta p
-tCheckPatC t app ta = do
+tCheckPatC rt t app ta = do
 --  tcTrace $ "tCheckPatC: " ++ show app ++ " :: " ++ show t
   app' <- dsEFields app
   let vs = patVars app'
   multCheck vs
   env <- mapM (\ v -> (,) v <$> newUVar) vs
-  withExtVals env $ do
-    (_sks, ds, pp) <- tCheckPat t app'
+  (sks, r) <- withExtVals env $ do
+    (sks, ds, pp) <- tCheckPat t app'
 --    tcTrace ("tCheckPatC: " ++ show pp)
 --    xt <- derefUVar t
 --    tcTrace ("tCheckPatC ds=" ++ show ds ++ "t=" ++ show xt)
-    -- XXX must check for leaking skolems
-    withDicts ds $
+    r <- withDicts ds $
       ta pp
+    return (sks, r)
+  -- Check for escaping existentials (skolems).
+  -- The pattern variables are no longer in the environment.
+  unless (null sks) $ do
+    env_tys <- getEnvTypes
+    esc_tvs <- getFreeTyVars (rt : t : env_tys)
+    let bad_tvs = filter (`elem` esc_tvs) sks
+    unless (null bad_tvs) $
+      tcError (getSLoc app) $ "existential type variable escapes its scope: " ++ unwords (map (showTypeUser . EVar) bad_tvs)
+  return r
 
 type EPatRet = ([TyVar], [(Ident, EConstraint)], EPat)  -- skolems, dictionaries, pattern
 
@@ -2892,7 +3203,7 @@ tcPatApCon mt args con xpt = do
       (sks, spt) <- shallowSkolemise avs apt
       (df, pf, pt) <-
         case getImplies spt of
-          Nothing -> return ([], con, apt)
+          Nothing -> return ([], con, spt)
           Just (ctx, pt') -> do
             di <- newADictIdent loc
             return ([(di, ctx)], EApp con (EVar di), pt')
@@ -2978,6 +3289,7 @@ tcBindGrp' bs = do
       return bs'
      else do
       let envts = getEnvTypes' oldState -- types in scope outside the group
+               ++ [ t | Entry t _ <- stElemsLcl (typeTable oldState) ]
       envvs <- getMetaTyVars envts      -- all unification variables in the environment
       let qvs' = qvs \\ envvs
       if null qvs' then                 -- no variables to generalize
@@ -2986,17 +3298,18 @@ tcBindGrp' bs = do
        -- Generalize
        cs <- mapM (derefUVar . snd) =<< gets constraints
        -- find constraints involving the local tyvars
-       let ctx = nubBy eqEType $
-                 filter (\ c -> not $ null $ intersect qvs' (metaTvs [c])) cs
-       let multiParam ct = length (snd (getApp ct)) /= 1
-       if any multiParam ctx ||       -- temporary workaround for
+       ctx <- pruneSuperClasses $
+              filter (\ c -> not $ null $ intersect qvs' (metaTvs [c])) cs
+       let badCtx ct = maybe True ((/= 1) . length . snd) (getAppM ct)
+                    || any (`notElem` qvs') (metaTvs [ct])
+       if any badCtx ctx ||       -- temporary workaround for
           -- Overloaded bind: fallback to monomorphic behavior
           not (null ctx) && not (all isSynFcn bs') then
          return bs'
         else do
 --        traceM $ "tcBindGrp: u=" ++ show u ++ " xts=" ++ show xts ++ " ts'=" ++ show ts' ++ " cs=" ++ show cs
 --        sub <- gets uvarSubst
---        traceM $ "  subst=" ++ show (IM.toList sub)
+--        traceM $ "  subst=" ++ show (WM.toList sub)
         -- Compute actual type signatures.
         -- Pattern bindings are treated specially.  A binding
         --   let (x, y) = foo z
@@ -3020,9 +3333,12 @@ tcBindGrp' bs = do
           return bs'
          else do
           -- There are constraints, so we need to re-typecheck for dictionary insertion.
-          -- First reset to state before type checking the group.
+          -- Reset to state before type checking the group, but preserve uvarSubst
+          -- and unique so outer unifications and meta-tyvars embedded in rxts remain
+          -- valid and do not collide with freshly allocated meta-tyvars.
 --          traceM $ "tcBindGrp redo"
-          put oldState                        -- reset state, with old constraints
+          cur <- get
+          put oldState{ uvarSubst = uvarSubst cur, unique = unique cur }
           extVals rxts                        -- add correct types to the symbol table
           mapM tcBind bs                      -- and type check again
 
@@ -3033,8 +3349,9 @@ isSynFcn _ = False
 
 generalizeType :: SLoc -> [TRef] -> EType -> T EType
 generalizeType loc vs t = noEffect $ do           -- ignore the setUVar done in here
-  let is = map (\ v -> mkIdentSLoc loc ('a':show v)) (metaTvs [t] `intersect` vs)
-  zipWithM_ (\ v i -> setUVar v (EVar i)) vs is   -- make real type variables
+  let vs' = metaTvs [t] `intersect` vs
+      is = map (\ v -> mkIdentSLoc loc ('a':show v)) vs'
+  zipWithM_ (\ v i -> setUVar v (EVar i)) vs' is  -- make real type variables
   t' <- derefUVar t                               -- and substitute those
   return $ eForall' QImpl (map (`IdKind` EVar dummyIdent) is) t'
 
@@ -3211,11 +3528,24 @@ subsCheckRho loc exp1 arho1 rho2 | Just _ <- getImplies arho1 = do
   (exp1', rho1) <- tInst exp1 arho1
   subsCheckRho loc exp1' rho1 rho2
 subsCheckRho loc exp1 rho1 rho2 | Just (a2, r2) <- getArrow rho2 = do -- Rule FUN
-  (a1, r1) <- unArrow loc rho1
-  subsCheckFun loc exp1 a1 r1 a2 r2
+  rho1' <- derefUVar rho1
+  case rho1' of
+    -- Not an arrow, unify the whole types so a mismatch reports both.
+    EVar _   -> unify loc rho1' rho2 >> return exp1
+    EApp _ _ | Nothing <- getArrow rho1' -> unify loc rho1' rho2 >> return exp1
+    _ -> do
+      (a1, r1) <- unArrow loc rho1'
+      subsCheckFun loc exp1 a1 r1 a2 r2
 subsCheckRho loc exp1 rho1 rho2 | Just (a1, r1) <- getArrow rho1 = do -- Rule FUN
-  (a2,r2) <- unArrow loc rho2
-  subsCheckFun loc exp1 a1 r1 a2 r2
+  rho2' <- derefUVar rho2
+  case rho2' of
+    -- Not an arrow, unify the whole types so a mismatch reports both
+    -- (and in the right order, unArrow would treat rho2 as the actual type).
+    EVar _   -> unify loc rho1 rho2' >> return exp1
+    EApp _ _ | Nothing <- getArrow rho2' -> unify loc rho1 rho2' >> return exp1
+    _ -> do
+      (a2,r2) <- unArrow loc rho2'
+      subsCheckFun loc exp1 a1 r1 a2 r2
 subsCheckRho loc exp1 tau1 tau2 = do  -- Rule MONO
 --  tcTrace $ "subsCheckRho: MONO " ++ show (tau1, tau2)
   unify loc tau1 tau2 -- Revert to ordinary unification
@@ -3413,29 +3743,31 @@ expandDict' :: HasCallStack => [IdKind] -> [EConstraint] -> Expr -> EConstraint 
 expandDict' avks actx edict acc = do
   let
     (bvks, bctx, cc) = splitContext acc
-    (iCls, args) = getApp cc
     vks = avks ++ bvks
     ctx = actx ++ bctx
-  case getTupleConstr iCls of
-    Just _ -> do
-      concat <$> mapM (\ (i, a) -> expandDict' vks ctx (mkTupleSel i (length args) `EApp` edict) a) (zip [0..] args)
-    Nothing -> do
-      ct <- gets classTable
-      case M.lookup iCls ct of
+  case getAppM cc of
+    Nothing -> return [(edict, vks, ctx, cc, [])]
+    Just (iCls, args) ->
+      case getTupleConstr iCls of
+        Just _ ->
+          concat <$> mapM (\ (i, a) -> expandDict' vks ctx (mkTupleSel i (length args) `EApp` edict) a) (zip [0..] args)
         Nothing -> do
-          -- if iCls is a variable it's not in the class table, otherwise it's an error
-          when (isConIdent iCls) $
-            --impossible
-            -- XXX it seems we can get here, e.g., Control.Monad.Fail without Applicative import
-            impossiblePP (acc, iCls)
-          return [(edict, vks, ctx, cc, [])]
-        Just (ClassInfo iks sups _ _ fds) -> do
-          let
-            vs = map idKindIdent iks
-            sub = zip vs args
-            sups' = map (subst sub) sups
-          insts <- concat <$> mapM (\ (i, sup) -> expandDict' vks ctx (EVar (mkSuperSel iCls i) `EApp` edict) sup) (zip [1 ..] sups')
-          return $ (edict, vks, ctx, cc, fds) : insts
+          ct <- gets classTable
+          case M.lookup iCls ct of
+            Nothing -> do
+              -- if iCls is a variable it's not in the class table, otherwise it's an error
+              when (isConIdent iCls) $
+                --impossible
+                -- XXX it seems we can get here, e.g., Control.Monad.Fail without Applicative import
+                impossiblePP (acc, iCls)
+              return [(edict, vks, ctx, cc, [])]
+            Just (ClassInfo iks sups _ _ fds) -> do
+              let
+                vs = map idKindIdent iks
+                sub = zip vs args
+                sups' = map (subst sub) sups
+              insts <- concat <$> mapM (\ (i, sup) -> expandDict' vks ctx (EVar (mkSuperSel iCls i) `EApp` edict) sup) (zip [1 ..] sups')
+              return $ (edict, vks, ctx, cc, fds) : insts
 
 mkSuperSel :: HasCallStack =>
               Ident -> Int -> Ident
@@ -3492,7 +3824,8 @@ defaultOneTyVar tv = do
   old <- get             -- get entire old state
   let cvs = nub [ c | (_, EApp (EVar c) (EUVar tv')) <- constraints old, tv == tv' ]  -- all C v constraints
 --  traceM $ "defaultOneTyVar: cvs = " ++ show cvs
-  dvs <- getSuperClasses cvs                            -- add superclasses
+  dvs <- nub . concatMap (mapMaybe (\ (_, _, _, cc, _) -> fst <$> getAppM cc)) <$>
+         mapM (\ c -> expandDict (EVar dummyIdent) (EApp (EVar c) (EUVar tv))) cvs   -- add superclasses
 --  traceM $ "defaultOneTyVar: dvs = " ++ show dvs
   let oneCls c | Just ts <- M.lookup c (defaults old) =
         take 1 $ filter (\ t -> all (\ cc -> soluble cc t) cvs) ts
@@ -3510,33 +3843,12 @@ defaultOneTyVar tv = do
       solveConstraints
     _ -> return []        -- Nothing solved
 
--- The transitive closure of super-classes.
--- XXX Somewhat duplicated with expandDict
-getSuperClasses :: [Ident] -> T [Ident]
-getSuperClasses ais = do
-  ct <- gets classTable
-  let loop done [] = done
-      loop done (i:is) | i `elem` done = loop done is
-                       | otherwise = i :
-        case M.lookup i ct of
-          Nothing -> error $ "getSuperClasses: " ++ show i
-          Just (ClassInfo _ supers _ _ _) ->
-            loop (i:done) (concatMap flatten supers ++ is)
-      flatten a =
-        case getApp a of
-          (c, ts) ->
-            case getTupleConstr c of
-              Nothing -> [c]
-              Just _ -> concatMap flatten ts
-  return $ loop [] ais
-
 {-
 showInstInfo :: InstInfo -> String
 showInstInfo (InstInfo m ds fds) = "InstInfo " ++ show (M.toList m) ++ " " ++ showListS showInstDict ds ++ show fds
 
 showInstDict :: InstDict -> String
-showInstDict (InstDict e ctxts) = showExpr e ++ " :: " ++ prettyShow (addConstraints ctx (tApps (mkIdent "_") ts))
-  where (ctx, ts) = ctxts 10000
+showInstDict (InstDict e _ ctx ts) = showExpr e ++ " :: " ++ prettyShow (addConstraints ctx (tApps (mkIdent "_") ts))
 
 showInstDef :: (Ident, InstInfo) -> String
 showInstDef (cls, InstInfo m ds _) = "instDef " ++ show cls ++ ": "
@@ -3605,8 +3917,6 @@ solveMany ((di, ct) : cnss) uns sol imp | Just (_, (dd, _)) <- find (eqEType ct 
 solveMany (cns@(di, ct) : cnss) uns sol imp = do
 --  tcTrace ("solveMany: trying " ++ showEType ct)
   let loc = getSLoc di
-      (iCls, cts) = getApp ct
-      solver = head [ s | (p, s) <- solvers, p iCls ]
   ads <- gets argDicts
   -- Check if we have an exact match among the arguments dictionaries.
   -- This is important to find tupled dictionaries in recursive calls.
@@ -3614,23 +3924,25 @@ solveMany (cns@(di, ct) : cnss) uns sol imp = do
     ai : _ -> do
 --      tcTrace $ "solve with arg " ++ show ct
       solveMany cnss uns ((ct, (di, EVar ai)) : sol) imp
-    [] -> do
-      msol <- solver loc iCls cts
---      tcTrace ("solveMany msol=" ++ show msol)
-      case msol of
-        Nothing           -> solveMany        cnss  (cns : uns)                  sol         imp
-        Just (de, gs, is) -> solveMany (gs ++ cnss)        uns ((ct, (di, de)) : sol) (is ++ imp)
+    [] ->
+      -- A constraint headed by an unsolved unification variable (e.g. a
+      -- Constraint-kinded parameter like `c (Identity a)` before fundep
+      -- improvement resolves `c`) must stay unsolved until `c` is unified.
+      case getAppM ct of
+        Nothing -> solveMany cnss (cns : uns) sol imp
+        Just (iCls, cts) -> do
+          let solver = head [ s | (p, s) <- solvers, p iCls ]
+          msol <- solver loc iCls cts
+--          tcTrace ("solveMany msol=" ++ show msol)
+          case msol of
+            Nothing           -> solveMany        cnss  (cns : uns)                  sol         imp
+            Just (de, gs, is) -> solveMany (gs ++ cnss)        uns ((ct, (di, de)) : sol) (is ++ imp)
 
 solveInst :: SolveOne
 solveInst loc iCls cts = do
 --  traceM $ "solveInst " ++ prettyShow cts
   it <- gets instTable
 --  tcTrace ("instances:\n" ++ unlines (map showInstDef (M.toList it)))
-  -- XXX The solveGen&co functions are not in the T monad.
-  -- But we sometimes need to instantiate type variable, so we use the
-  -- hack to pass dowwn a starting uniq.
-  -- This ought to be fixed, but is will be less efficient.
-  uniq <- do ts <- get; let { u = unique ts }; put ts{ unique = u+100 }; return u   -- make room for many UVars
   case M.lookup iCls it of
     Nothing -> return Nothing   -- no instances, so no chance
     Just (InstInfo atomMap insts fds) -> do
@@ -3641,31 +3953,41 @@ solveInst loc iCls cts = do
             -- If the goal is just (C T) and there is an instance, the solution is simple
             Just e  -> return $ Just (e, [], [])
             -- Not found, but there might be a generic instance
-            Nothing -> solveGen uniq (M.null atomMap) fds insts loc iCls cts
-        _           -> solveGen uniq (M.null atomMap) fds insts loc iCls cts
+            Nothing -> solveGen (M.null atomMap) fds insts loc iCls cts
+        _           -> solveGen (M.null atomMap) fds insts loc iCls cts
 
 -- When matching constraint (C _a) against an instance of the form
 -- instance (C b) then we don't want to match if the
 -- _a is later instantiated and it turns out we should
 -- have matched a (C T) instead.
-solveGen :: TRef -> Bool -> [IFunDep] -> [InstDict] -> SolveOne
-solveGen uniq noAtoms fds insts loc iCls cts = do
+solveGen :: Bool -> [IFunDep] -> [InstDict] -> SolveOne
+solveGen noAtoms fds insts loc iCls cts = do
 --  tcTrace ("solveGen: " ++ show (iCls, cts))
 --  tcTrace ("solveGen: insts=" ++ show insts)
-  let matches = getBestMatches $ findMatches uniq noAtoms loc fds insts cts
---  tcTrace ("solveGen: matches allMatches =" ++ showListS show (findMatches uniq noAtoms loc fds insts cts))
+  let matches = getBestMatches $ findMatches noAtoms loc fds insts cts
+--  tcTrace ("solveGen: matches allMatches =" ++ showListS show (findMatches noAtoms loc fds insts cts))
 --  tcTrace ("solveGen: matches bestMatches=" ++ showListS showMatch matches)
   case matches of
-    []              -> return Nothing
-    [(de, ctx, is)] ->
-      if null ctx then
-        return $ Just (de, [], is)
+    [] -> return Nothing
+    [(de, n, s, ctx, is, rawImp)] -> do
+      u <- if n == 0 || (null ctx && null rawImp) then
+             return 0
+           else do
+             ts <- get
+             let u0 = unique ts
+             put ts{ unique = u0 + n }
+             return u0
+      let inst = if n == 0 then const id else instEUVar u
+          ctx' = map (inst s) ctx
+          imp' = [ (l, inst is t, t') | (l, t, t') <- rawImp ]
+      if null ctx' then
+        return $ Just (de, [], imp')
       else do
         d <- newDictIdent loc
 --        tcTrace ("constraint " ++ showIdent di ++ " :: " ++ showEType ct ++ "\n" ++
---                "   turns into " ++ showIdent d ++ " :: " ++ showEType (tupleConstraints ctx) ++ ", " ++
+--                "   turns into " ++ showIdent d ++ " :: " ++ showEType (tupleConstraints ctx') ++ ", " ++
 --                showIdent di ++ " = " ++ showExpr (EApp de (EVar d)))
-        return $ Just (EApp de (EVar d), [(d, tupleConstraints ctx)], is)
+        return $ Just (EApp de (EVar d), [(d, tupleConstraints ctx')], imp')
     _ -> tcError loc $ "Multiple constraint solutions for: " ++ showEType (tApps iCls cts)
 --                     ++ show (map fst matches)
 
@@ -3697,13 +4019,16 @@ solveTypeEq _ _ _ = impossible
 solveCoercible :: HasCallStack => SolveOne
 solveCoercible loc iCls [t1, t2] = do
 --  traceM $ "solveCoercible " ++ prettyShow [t1, t2]
-  -- pretend newtypes are type synonyms
-  (t1', t2') <- withNewtypeAsSyns $
-    (,) <$> expandSynNoChk t1 <*> expandSynNoChk t2
+  hasRoles <- coercibleHeads iCls
+  -- pretend newtypes are type synonyms, if their constructor is in scope
+  ntSyn <- getNewtypeSyn
+  syns <- gets synTable
+  let t1' = expandSynCo hasRoles ntSyn syns t1
+      t2' = expandSynCo hasRoles ntSyn syns t2
   -- walk over the types in parallel,
   -- and generate new Coercible constraints when not equal.
 --  traceM $ "solveCoercible: " ++ showExprRaw t1' ++ " and " ++ showExprRaw t2'
-  case genCoerce t1' t2' of
+  case genCoerce hasRoles t1' t2' of
     Nothing -> solveInstCoercible loc iCls t1 t2  -- look for a dict argument
     Just [(u1, u2)] | u1 `eqEType` t1 && u2 `eqEType` t2 -> solveInstCoercible loc iCls t1 t2  -- look for a dict argument
     Just tts -> do
@@ -3714,14 +4039,91 @@ solveCoercible loc iCls [t1, t2] = do
       return $ Just (ETuple [], ncs, [])
 solveCoercible _ _ _ = impossible
 
-genCoerce :: EType -> EType -> Maybe [(EType, EType)]
-genCoerce t1 t2 | eqEType t1 t2 = Just []
-genCoerce t1@(EUVar _) t2 = Just [(t1, t2)]
-genCoerce t1@(EVar _)  t2 = Just [(t1, t2)]
-genCoerce t1 t2@(EUVar _) = Just [(t1, t2)]
-genCoerce t1 t2@(EVar _)  = Just [(t1, t2)]
-genCoerce (EApp f1 a1) (EApp f2 a2) = (++) <$> genCoerce f1 f2 <*> genCoerce a1 a2
-genCoerce _ _ = Nothing
+-- Walk over the types in parallel and generate Coercible constraints where they differ.
+-- An application of a type constructor that has a Coercible instance (i.e., a role
+-- annotation) is not decomposed, instead it is left for the instance to solve.
+genCoerce :: ((Ident, Int) -> Bool) -> EType -> EType -> Maybe [(EType, EType)]
+genCoerce hasRoles = gen
+  where
+    gen t1 t2 | eqEType t1 t2 = Just []
+    gen t1@(EUVar _) t2 = Just [(t1, t2)]
+    gen t1@(EVar _)  t2 = Just [(t1, t2)]
+    gen t1 t2@(EUVar _) = Just [(t1, t2)]
+    gen t1 t2@(EVar _)  = Just [(t1, t2)]
+    gen t1@(EApp f1 a1) t2@(EApp f2 a2)
+      | Just h1 <- tyConApp t1, Just h2 <- tyConApp t2, h1 == h2, hasRoles h1 = Just [(t1, t2)]
+      | otherwise = (++) <$> gen f1 f2 <*> gen a1 a2
+    gen _ _ = Nothing
+
+-- Expand synonyms, but not inside applications of type constructors that have roles,
+-- since e.g. a nominal argument must not have its newtypes expanded.
+-- Synonym arguments are substituted unexpanded, so that an application with roles
+-- in the synonym body gets the original arguments.
+expandSynCo :: ((Ident, Int) -> Bool) -> (Ident -> Maybe EType) -> SynTable -> EType -> EType
+expandSynCo hasRoles ntSyn syns = esyn
+  where
+    esyn = syn []
+    syn ts t =
+      case t of
+        EApp f a -> syn (a : ts) f
+        EVar i
+          | hasRoles (i, length ts) -> eApps t ts
+          | Just (EForall _ vks tt) <- M.lookup i syns <|> ntSyn i, length vks <= length ts ->
+              let (as, ts') = splitAt (length vks) ts
+              in  syn ts' (subst (zip (map idKindIdent vks) as) tt)
+          | otherwise -> eApps t (map esyn ts)
+        EUVar _ -> eApps t (map esyn ts)
+        ESign a _ -> syn ts a
+        EForall b iks tt | null ts -> EForall b iks (esyn tt)
+        ELit _ _ -> t
+        _ -> impossiblePP t
+
+-- Get a function that gives the representation type of a newtype, as a type synonym.
+-- It only does so if the newtype constructor is in scope, i.e.,
+-- it is visible unqualified or qualified with one of the import qualifiers.
+-- Directly recursive newtypes are not expanded.
+getNewtypeSyn :: T (Ident -> Maybe EType)
+getNewtypeSyn = do
+  dt <- gets dataTable
+  venv <- gets valueTable
+  quals <- gets importQuals
+  let ntSyn qi =
+        case M.lookup qi dt of
+          Just (Newtype (_, vs) (Constr _ _ c _ et) _) ->
+            let t = either (snd . head) (snd . snd . head) et
+            in  if qi `notElem` allVarsExpr t && visible (qualIdent (qualOf qi) c) c then
+                  case etaReduce vs t of (vs', t') -> Just (EForall QExpl vs' t')
+                else
+                  Nothing
+          _ -> Nothing
+      -- Check if the constructor qc is in scope, under the name c or q.c.
+      visible qc c = any isCon (c : map (`qualIdent` c) quals)
+        where isCon i =
+                case stLookupST i venv of
+                  STOne e   -> isQc e
+                  STMany es -> any isQc es
+                  STNone    -> False
+              isQc (Entry (ECon con) _) = conIdent con == qc
+              isQc _ = False
+  return ntSyn
+
+-- Get the type constructor and number of arguments of a type application.
+tyConApp :: EType -> Maybe (Ident, Int)
+tyConApp = go 0
+  where go n (EApp f _) = go (n + 1) f
+        go n (EVar i) | isConIdent i = Just (i, n)
+        go _ _ = Nothing
+
+-- The type constructors (and their arity) that have Coercible instances.
+-- These instances come from role annotations.
+coercibleHeads :: Ident -> T ((Ident, Int) -> Bool)
+coercibleHeads iCls = do
+  it <- gets instTable
+  case M.lookup iCls it of
+    Nothing -> return (const False)
+    Just (InstInfo _ insts _) -> do
+      let hds = [ h | InstDict _ _ _ (t : _) <- insts, Just h <- [tyConApp t] ]
+      return (`elem` hds)
 
 solveInstCoercible :: SLoc -> Ident -> EType -> EType -> T (Maybe (Expr, [Goal], [Improve]))
 solveInstCoercible loc iCls t1 t2 = do
@@ -3743,11 +4145,15 @@ solveInstCoercible loc iCls t1 t2 = do
 -- XXX It's rather inefficient to do this over and over.
 -- XXX We give up on direct recursive newtypes.  Should do it for mutual recursion too.
 withNewtypeAsSyns :: T a -> T a
-withNewtypeAsSyns act = do
+withNewtypeAsSyns = withSomeNewtypesAsSyns (const True)
+
+-- Treat the newtypes whose names satisfy the predicate as synonyms.
+withSomeNewtypesAsSyns :: (Ident -> Bool) -> T a -> T a
+withSomeNewtypesAsSyns expand act = do
   st <- gets synTable  -- get old syntable
   -- Copy newtypes to syn table
   dt <- gets dataTable
-  let ext (qi, Newtype (_, vs) (Constr _ _ _c _ et) _) = do
+  let ext (qi, Newtype (_, vs) (Constr _ _ _c _ et) _) | expand qi = do
           -- XXX We should check that the constructor name (_c) is visible.
           -- But this is tricky since we don't know under what qualified name it
           -- it could be visible.
@@ -3780,26 +4186,42 @@ solveKnownSymbol loc iCls ts = solveInst loc iCls ts  -- look for a dict argumen
 mkConstDict :: SLoc -> Ident -> Expr -> T (Maybe (Expr, [Goal], [Improve]))
 mkConstDict loc iCls e = do
   let res = EApp (EVar $ mkClassConstructor iCls) fcn
-      fcn = EApp (ELit loc (LPrim "K")) e                -- constant function
+      fcn = EApp (ELit loc (LPrim PK)) e                -- constant function
   return $ Just (res, [], [])
 
 type TySubst = [(TRef, EType)]
 
+-- A candidate match before fresh TRefs are allocated for any unbound pattern vars:
+-- (dict expr, quantified var count, full subst, context, fd-input subst, raw improvements).
+type Match = (Expr, TRef, TySubst, [EConstraint], TySubst, [Improve])
+
 -- Given some instances and a constraint, find the matching instances.
--- For each matching instance return: (subst-size, (dict-expression, new-constraints))
+-- For each matching instance return: (subst-size, match)
 -- The subst-size is the size of the substitution that made the input instance match.
 -- It is a measure of how exact the match is.
-findMatches :: TRef -> Bool -> SLoc -> [IFunDep] -> [InstDict] -> [EType] -> [(Int, (Expr, [EConstraint], [Improve]))]
-findMatches _ False _ _ _ [EUVar _] = []
-findMatches uniq _ loc fds ds its =
+findMatches :: Bool -> SLoc -> [IFunDep] -> [InstDict] -> [EType] -> [(Int, Match)]
+findMatches False _ _ _ [EUVar _] = []
+findMatches _ loc fds ds its =
  let rrr =
-       [ (length s, (de, map (substEUVar s) ctx, imp))
-       | (InstDict de ctxts) <- ds
-       , let (ctx, ts) = ctxts uniq
-       , Just (s, imp) <- [matchTypes loc ts its fds]
+       [ (length s, (de, n, s, ctx, is, rawImp))
+       | InstDict de n ctx ts <- ds
+       , Just (s, is, rawImp) <- [matchTypes loc ts its fds]
        ]
  in --trace ("findMatches: " ++ showListS showInstDict ds ++ "; " ++ show its ++ "; " ++ show fds ++ "; " ++ show rrr)
     rrr
+
+-- Instantiate a pattern type from an InstDict: substitute matched pattern
+-- variables (0 .. n-1) from s, and turn any remaining unbound pattern
+-- variables into fresh unification variables starting at u.
+instEUVar :: TRef -> TySubst -> EType -> EType
+instEUVar u s = go
+  where
+    go t@(EVar _)        = t
+    go t@(ELit _ _)      = t
+    go (EApp f a)        = EApp (go f) (go a)
+    go (EUVar i)         = fromMaybe (EUVar (u + i)) (lookup i s)
+    go (EForall b iks t) = EForall b iks (go t)
+    go _                 = impossible
 
 -- Do substitution for EUVar.
 -- XXX similar to derefUVar
@@ -3814,7 +4236,7 @@ substEUVar _ _ = impossible
 
 -- Length of lists match, because of kind correctness.
 -- fds is a non-empty list.
-matchTypes :: SLoc -> [EType] -> [EType] -> [IFunDep] -> Maybe (TySubst, [Improve])
+matchTypes :: SLoc -> [EType] -> [EType] -> [IFunDep] -> Maybe (TySubst, TySubst, [Improve])
 matchTypes _ ats ats' [] = do
   -- Simple special case when there are no fundeps.
 --  traceM $ "\nmatchTypes " ++ prettyShow (ats, ats') ++ show ats
@@ -3822,10 +4244,10 @@ matchTypes _ ats ats' [] = do
       loop r _ _ = pure r
   s <- loop [] ats ats'
 --  traceM $ "\nmatchTypes " ++ prettyShow (ats, ats', s)
-  pure (s, [])
+  pure (s, [], [])
 matchTypes loc ts ts' fds = asum $ map (matchTypesFD loc ts ts') fds
 
-matchTypesFD :: SLoc -> [EType] -> [EType] -> IFunDep -> Maybe (TySubst, [Improve])
+matchTypesFD :: SLoc -> [EType] -> [EType] -> IFunDep -> Maybe (TySubst, TySubst, [Improve])
 --matchTypesFD _ ts ts' io | trace ("matchTypesFD: " ++ show (ts, ts', io)) False = undefined
 matchTypesFD loc ts ts' (ins, outs) = do
   let matchFD :: Bool -> EType -> EType -> Maybe TySubst
@@ -3834,8 +4256,8 @@ matchTypesFD loc ts ts' (ins, outs) = do
   tms <- sequence $ zipWith3 matchFD outs ts ts'
   tm  <- combineTySubsts tms               -- combine all substitutions
   is  <- combineTySubsts [ s | (True, s) <- zip ins tms]  -- subst from input FDs
-  let imp = [ (loc, substEUVar is t, t') | (True, t, t') <- zip3 outs ts ts' ]  -- improvements
-  pure (tm, imp)
+  let imp = [ (loc, t, t') | (True, t, t') <- zip3 outs ts ts' ]  -- raw improvements
+  pure (tm, is, imp)
 
 -- Match two types, instantiate variables in the first type.
 matchType :: TySubst -> EType -> EType -> Maybe TySubst
@@ -3850,7 +4272,7 @@ matchType = match
     match r (EUVar i) t' =
       -- For a variable, check that any previous match is the same.
       case lookup i r of
-        Just t  -> match r t t'
+        Just t  -> if eqEType t t' then pure r else Nothing
         Nothing -> pure ((i, t') : r)
     match _ _ _ = Nothing
 
@@ -3866,18 +4288,18 @@ combineTySubsts = combs []
     comb1 v t r =
       case lookup v r of
         Nothing -> Just ((v, t) : r)
-        Just t' -> matchType r t' t
+        Just t' -> if eqEType t' t then Just r else Nothing
 
 -- Get the best matches.  These are the matches with the smallest substitution.
 -- Always prefer arguments rather than global instances.
 -- If there are multiple alternatives with the args, just pick one.
 -- This can arise from diamonds in the superclass chain.
-getBestMatches :: [(Int, (Expr, [EConstraint], [Improve]))] -> [(Expr, [EConstraint], [Improve])]
+getBestMatches :: [(Int, Match)] -> [Match]
 getBestMatches [] = []
 getBestMatches ams =
-  let isDictArg (EVar i) = (adictPrefix ++ uniqIdentSep) `isPrefixOf` unIdent i
+  let isDictArg (EVar i) = isPrefixIdent (adictPrefix ++ uniqIdentSep) i
       isDictArg _ = True
-      (args, insts) = partition (\ (_, (ei, _, _)) -> isDictArg ei) ams
+      (args, insts) = partition (\ (_, (ei, _, _, _, _, _)) -> isDictArg ei) ams
       pick ms =
         let b = minimum (map fst ms)         -- minimum substitution size
         in  [ ec | (s, ec) <- ms, s == b ]   -- pick out the smallest
@@ -3891,6 +4313,11 @@ checkConstraints = do
     [] -> return ()
     (i, t) : _ -> do
       t' <- derefUVar t
+      case t' of
+        EApp (EApp (EVar eq) a) e | eq == identTypeEq -> mismatchError (getSLoc i) (a, e)
+        _ -> do
+          c <- head <$> niceTypes [t']
+          tcError (getSLoc i) $ "no instance for (" ++ showTypeUser c ++ ")"
 {-
       is <- gets instTable
       traceM $ "Cannot satisfy constraint: " ++ unlines (map (\ (xi, ii) -> show xi ++ ":\n  " ++ showInstInfo ii) (M.toList is))
@@ -3901,8 +4328,6 @@ checkConstraints = do
       cs' <- gets constraints
       traceM (show (length cs, length cs'))
 -}
-      tcError (getSLoc i) $ "Cannot satisfy constraint: " ++ showExpr t'
-                            ++ "\n     fully qualified: " ++ showExprRaw t'
 
 -- Add a type equality constraint.
 addEqConstraint :: SLoc -> EType -> EType -> T ()

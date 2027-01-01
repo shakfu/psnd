@@ -56,6 +56,8 @@ import Data.Eq
 import Data.Float
 import Data.Fractional
 import Data.Function
+import Data.Functor.Const_Type
+import Data.Functor.Identity
 import Data.Maybe
 import Data.Monoid
 import Data.Int
@@ -262,32 +264,6 @@ readListPrecDefault = list readPrec
 -- * Comments are not treated properly
 lex :: ReadS String             -- As defined by H2010
 lex s  = readP_to_S L.hsLex s
-
--- | Read a string representation of a character, using Haskell
--- source-language escape conventions.  For example:
---
--- > lexLitChar  "\\nHello"  =  [("\\n", "Hello")]
---
-lexLitChar :: ReadS String      -- As defined by H2010
-lexLitChar = readP_to_S (do { (s, _) <- P.gather L.lexChar ;
-                              let { s' = removeNulls s } ;
-                              return s' })
-    where
-    -- remove nulls from end of the character if they exist
-    removeNulls [] = []
-    removeNulls ('\\':'&':xs) = removeNulls xs
-    removeNulls (first:rest) = first : removeNulls rest
-        -- There was a skipSpaces before the P.gather L.lexChar,
-        -- but that seems inconsistent with readLitChar
-
--- | Read a string representation of a character, using Haskell
--- source-language escape conventions, and convert it to the character
--- that it encodes.  For example:
---
--- > readLitChar "\\nHello"  =  [('\n', "Hello")]
---
-readLitChar :: ReadS Char       -- As defined by H2010
-readLitChar = readP_to_S L.lexChar
 
 -- | Reads a non-empty string of decimal digits.
 lexDigits :: ReadS String
@@ -857,3 +833,5 @@ deriving newtype instance Read WordPtr
 deriving instance Read a => Read (First a)
 deriving instance Read a => Read (Last a)
 deriving instance Read (f a) => Read (Ap f a)
+deriving instance Read a => Read (Identity a)
+deriving instance Read a => Read (Const a b)

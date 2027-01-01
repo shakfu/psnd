@@ -28,6 +28,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ### Changed
 
+- **`MHS_EMBED_MODE=PKG` and `SRC` are disabled**: they make `psnd` ~11MB larger than the `_ZSTD` modes and start no faster. `-DMHS_ALLOW_UNCOMPRESSED=ON` re-enables them.
+
+- **Vendored MicroHs 0.16.5.0 -> 0.18.8.0**: a cold `psnd mhs -r` drops from 5.5s to 2.3s, and the `psnd` binary grows from 8.3MB to 9.3MB. `Int` arithmetic wraps on overflow again instead of raising. MIDI imports are now marked `unsafe`, because 0.18 can run unmarked ones on other OS threads and `midi_ffi.c` has no locks. In an existing checkout, delete `source/thirdparty/MicroHs/bin/` before building, or the old compiler stays in use. New tests cover the REPL and `-o` executables. See `docs/dev/updating-microhs.md`.
+
 - **Variant matrix runs on release tags, not nightly**: `build-matrix.yml` now runs on the same tags as `release.yml`, or by hand. The 04:00 UTC schedule rebuilt the full matrix on days with no commits.
 
 - **Editor search is event-driven, ported from loki**: search state lives on the view, and `modal_process_event()` sends keys to it while active. Search used to run its own loop reading a terminal fd, so `Ctrl-F` did nothing in the web host or any other session client, including through the `find` keybinding. The prompt now also reaches the session view model. Background Lua can edit rows mid-search, so the match highlight is restored from a copy, clipped to the row's current length. `search.c` and `search.h` are again identical to loki's (`make check-sync` in loki).
@@ -53,6 +57,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 - **`make test-asan`**: runs the `test-tsf` suite with `PSND_ENABLE_ASAN` in `build-asan/`, so the cached option stays out of `make test`. ASan builds skip stripping `psnd`, so ASan stack traces show function names. All 83 tests pass under it.
 
 ### Fixed
+
+- **`make` kept the previous MHS variant**: after `make mhs-src` or `make no-mhs`, a plain `make` reused the cached MHS options. Every target now sets them.
+
+- **`mhs-midi` did not find its libraries in a build tree**: it searched paths from an older repo layout. It now falls back to the source tree it was built from.
+
+- **`psnd mhs -sf` was ignored**: psnd built its MHS REPL without the shared audio context, so notes only went to MIDI and a missing soundfont gave no error. As in the other REPLs, a configured or discovered soundfont is now used too.
+
+- **Shared commands did nothing in the MHS REPL**: `:list`, `:sf`, `:link` and others were unknown, and `:panic` acted on the wrong process. They now go over a socket to the child process that plays the notes. `:stop`, `:panic` and Ctrl-C also interrupt the running line. MicroHs checks for an interrupt only every 100000 reductions, which a loop of sleeps takes minutes to reach, so `midiSleep` checks as well.
+
+- **`psnd mhs -p N` never opened a port**: it checked `N` against a port list it had not read yet.
+
+- **The MHS REPL took 3s to start** even when MicroHs was ready in under 1s, and discarded keys typed meanwhile. It now waits for the first prompt.
+
+- **The MHS REPL played nothing on macOS**: it ran MicroHs in a forked process without `exec`, where CoreMIDI could not open the default port. `midiIsOpen` was `False` and `midiListPorts` could crash. The child now runs `psnd` again.
+
+- **The MHS compile cache went stale after an edit**: psnd saved it only on the first run in a directory, so later edits and other programs recompiled on every run. It is now saved when a module changes. It also moved from `.mhscache` in the working directory to the user cache folder, with one file of about 2MB per program: `~/Library/Caches/psnd/mhs` on macOS, `~/.cache/psnd/mhs` elsewhere, or under `$XDG_CACHE_HOME`. psnd deletes files unused for 30 days and keeps the total under 50MB. An existing `.mhscache` is no longer read and can be deleted; `psnd mhs -C` still uses one. See `docs/dev/updating-microhs.md`.
+
+- **One MHS program could break another in the same directory**: a cached module's instances stayed visible, so a second program defining the same instance failed with `Duplicate instance`. Cached modules the program does not use are now dropped.
+
+- **`midiInit` and `midiCleanup` broke `psnd mhs -o`**: `Midi.hs` imported C names that `midi_ffi.h` does not declare, so the generated C did not compile.
+
+- **Random functions failed in interpreted MHS programs**: `midiRandom`, `midiRandomRange` and `midiSeedRandom` had no entry in psnd's FFI table, and stopped with `FFI unknown`. A new test compares the table with the imports in `Midi.hs`.
+
+- **`-DBUILD_EXAMPLES=ON` links**: the MHS examples missed `libremidi` and `music_theory`. Their build also no longer writes `.mhscache` into the vendored tree.
 
 - **Visual `d` deleted nothing**: it yanks before deleting, and a successful copy clears the selection, so `delete_selection()` found none. In a terminal the OSC 52 copy always succeeds, so `d` never deleted. The selection is now kept across the yank; visual `x` was unaffected.
 

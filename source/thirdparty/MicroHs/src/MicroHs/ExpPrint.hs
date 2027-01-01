@@ -1,12 +1,15 @@
 {-# OPTIONS_GHC -Wno-incomplete-uni-patterns #-}
-module MicroHs.ExpPrint(toStringCMdl, toStringP, encodeString, combVersion, removeUnused, renumberCMdl) where
+module MicroHs.ExpPrint(toStringCMdl, toStringP, encodeString, combVersion, removeUnused, renumberCMdl, renumberCMdlNames, renumberCMdlM) where
 import qualified Prelude(); import MHSPrelude
 import qualified Data.ByteString.Char8 as BS
 import Data.Char(ord, chr)
+import Data.Function(on)
+import Data.List(nubBy)
 import qualified MicroHs.IdentMap as M
 import Data.Maybe
 import MicroHs.Desugar(LDef)
 import MicroHs.EncodeData(encList)
+import MicroHs.Error(mhsError)
 import MicroHs.Exp
 import MicroHs.Expr(Lit(..), showLit, errorMessage, HasLoc(..), CType)
 import MicroHs.Ident(Ident, showIdent, mkIdent, showSLoc)
@@ -15,12 +18,12 @@ import MicroHs.State
 import MicroHs.TypeCheck(isInstId)
 
 type CMdl = ([LDef], Exp)
-type ForExpTable = [(Ident, Ident, CType)]
+type ForExpTable = [(Ident, Ident, CType, IsJavascript)]
 
 -- Version number of combinator file.
 -- Must match version in eval.c.
 combVersion :: String
-combVersion = "v8.4\n"
+combVersion = "v9.4\n"
 
 -- Remove unused definitions.  Only used for dumping definitions.
 removeUnused :: CMdl -> [LDef]
@@ -31,19 +34,35 @@ removeUnused (ds, emain) = dfs roots M.empty
     dMap = M.fromList ds
     dfs :: [Ident] -> M.Map Exp -> [LDef]
     dfs [] done = M.toList done
-    dfs (i:is) done | Just _ <- M.lookup i done = dfs is done
+    dfs (i:is) done | isJust (M.lookup i done) = dfs is done
                     | otherwise = dfs (freeVars e ++ is) (M.insert i e done)
                                   where e = fromMaybe (error $ "removeUnused: undef " ++ show i) $ M.lookup i dMap
+
+renumberCMdl :: CMdl -> (ForExpTable, CMdl)
+renumberCMdl cmdl =
+  let (fexps, cmdl', _) = renumberCMdlNames cmdl
+  in  (fexps, cmdl')
+
+-- As renumberCMdl, but also return the label (a number) of each definition,
+-- together with its original name.
+renumberCMdlNames :: CMdl -> (ForExpTable, CMdl, [(String, Ident)])
+renumberCMdlNames (ds, emain) =
+  let fexps = [ (i, t, js) | (i, e) <- ds, Just (js, _, t) <- [getForExp e] ]
+      dMap = M.fromList $ checkDupInstances ds
+  in  renumberCMdlMNames fexps dMap emain
 
 -- Rename (to a numbers) top level definitions and remove unused ones.
 -- This is the "linking" of the program.
 -- Returns the renamed foreign exports and the "linked" CNdl
-renumberCMdl :: CMdl -> (ForExpTable, CMdl)
-renumberCMdl (ds, emain) =
+renumberCMdlM :: [(Ident, CType, IsJavascript)] -> M.Map Exp -> Exp -> (ForExpTable, CMdl)
+renumberCMdlM fexps dMap emain =
+  let (fexps', cmdl, _) = renumberCMdlMNames fexps dMap emain
+  in  (fexps', cmdl)
+
+renumberCMdlMNames :: [(Ident, CType, IsJavascript)] -> M.Map Exp -> Exp -> (ForExpTable, CMdl, [(String, Ident)])
+renumberCMdlMNames fexps dMap emain =
   let
-    fexps = [ (i, t) | (i, e) <- ds, Just (_, t) <- [getForExp e] ]
-    roots = freeVars emain ++ map fst fexps
-    dMap = M.fromList ds
+    roots = freeVars emain ++ [ i | (i, _, _) <- fexps ]
     -- Shake the tree bottom-up, renaming identifiers as we go along.
     -- This is much faster than (say) computing the sccs and walking that.
     dfs :: Ident -> State (Int, M.Map Exp, [LDef]) ()
@@ -59,7 +78,7 @@ renumberCMdl (ds, emain) =
           mapM_ dfs $ freeVars e
           -- Now that n's children are done, compute its actual entry.
           (i', seen', r') <- get
-          put (i'+1, M.insert n (ref i') seen', (mkIdent $ show i', substv e) : r')
+          put (i'+1, M.insert n (ref i') seen', (mkIdent $ '_':show i', substv e) : r')
     (_, (_, defs, res)) = runState (mapM_ dfs roots) (0, M.empty, [])
     ref i = Var $ mkIdent $ "_" ++ show i
     findIdentIn n m = fromMaybe (errorMessage (getSLoc n) $ "No definition found for: " ++ showIdent n) $
@@ -70,11 +89,13 @@ renumberCMdl (ds, emain) =
         Var n -> findIdent n
         App f a -> App (substv f) (substv a)
         e -> e
-    fexps' = [ (unVar (findIdent i), i, t) | (i, t) <- fexps ]
+    fexps' = [ (unVar (findIdent i), i, t, js) | (i, t, js) <- fexps ]
       where unVar (Var n) = n
             unVar _ = undefined
+    -- The label of each definition (the number after the _), and its name.
+    names = [ (drop 1 (showIdent l), n) | (n, Var l) <- M.toList defs ]
   in
-    (fexps', (checkDupInstances res, substv emain))
+    (fexps', (res, substv emain), names)
 
 -- The argument is all definitions and the main expression.
 -- The result is the program as a string.
@@ -82,9 +103,9 @@ toStringCMdl :: CMdl -> String
 toStringCMdl (ds, emain) =
   let
     def :: (Ident, Exp) -> (String -> String) -> (String -> String)
-    def (i, e) r | Just (e', _) <- getForExp e = def (i, e') r
+    def (i, e) r | Just (_, e', _) <- getForExp e = def (i, e') r
     def (i, e) r =
-      ("A " ++) . toStringP e . ((":" ++ showIdent i ++  " @\n") ++) . r . ("@" ++)
+      ("A " ++) . toStringP e . ((":" ++ tail (showIdent i) ++  " @\n") ++) . r . ("@" ++)
 
     res :: String -> String
     res = foldr def (toStringP emain) ds
@@ -94,12 +115,12 @@ toStringCMdl (ds, emain) =
 checkDupInstances :: [LDef] -> [LDef]
 checkDupInstances ds =
   case dupInstances ds of
-    (n1 : n2 : _) : _ ->
+    (n2 : n1 : _) : _ ->
       errorMessage (getSLoc n1) $ "Duplicate instance " ++ unmangleInst (showIdent n1) ++ " at " ++ showSLoc (getSLoc n2)
     _ -> ds
 
 dupInstances :: [LDef] -> [[Ident]]
-dupInstances = filter ((> 1) . length) . groupSort . filter isInstId . map fst
+dupInstances = filter ((> 1) . length) . map (nubBy ((==) `on` getSLoc)) . groupSort . filter isInstId . map fst
 
 -- XXX not nice
 unmangleInst :: String -> String
@@ -114,7 +135,7 @@ toStringP ae =
     Lit (LStr s) ->
       -- Encode very short string directly as combinators.
       if length s > 1 then
-        toStringP (App (Lit (LPrim "fromUTF8")) (Lit (LBStr (BS.pack (utf8encode s)))))
+        toStringP (App (litPrim "fromUTF8") (Lit (LBStr (BS.pack (utf8encode s)))))
       else
         toStringP (encodeString s)
     Lit (LBStr s) | BS.length s > 100 -> byteString s -- arbitrary limit

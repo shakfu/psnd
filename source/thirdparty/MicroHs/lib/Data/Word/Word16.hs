@@ -1,4 +1,4 @@
--- Copyright 2023,2024 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module Data.Word.Word16(Word16, byteSwap16, bitReverse16) where
 import qualified Prelude()              -- do not import Prelude
@@ -15,7 +15,6 @@ import Data.Function
 --import Data.Int()  -- instances only
 import Data.Integer_Type
 import Data.Integral
-import Data.List
 import Data.Maybe_Type
 import Data.Num
 import Data.Ord
@@ -51,11 +50,14 @@ instance Num Word16 where
   abs x = x
   signum x = if x == 0 then 0 else 1
   fromInteger i = w16 (_integerToWord i)
+  _fromInt = w16 . primIntToWord
+  _fromWord = w16
 
 instance Integral Word16 where
   quot = bin16 primWordQuot
   rem  = bin16 primWordRem
   toInteger = _wordToInteger . unW16
+  _fromIntegral = _fromWord . unW16
 
 instance Bounded Word16 where
   minBound = w16 0
@@ -102,6 +104,7 @@ instance Bits Word16 where
   bitSizeMaybe _ = Just 16
   bitSize _ = 16
   bit = bitDefault
+  rotate = rotateDefault
   testBit = testBitDefault
   popCount = primWordPopcount . unW16
   zeroBits = 0

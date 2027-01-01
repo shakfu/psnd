@@ -1,4 +1,4 @@
--- Copyright 2023 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module MicroHs.List where
 import qualified Prelude(); import MHSPrelude
@@ -69,6 +69,9 @@ deleteAllBy eq x (y:ys) = if eq x y then deleteAllBy eq x ys else y : deleteAllB
 
 deleteAllsBy :: forall a . (a -> a -> Bool) -> [a] -> [a] -> [a]
 deleteAllsBy eq = foldl (flip (deleteAllBy eq))
+
+deleteAlls :: forall a . Eq a => [a] -> [a] -> [a]
+deleteAlls = deleteAllsBy (==)
 
 padLeft :: Int -> String -> String
 padLeft n s = replicate (n - length s) ' ' ++ s

@@ -12,7 +12,6 @@ import Data.Function
 import Data.Int.Int
 import Data.Integer_Type
 import Data.Integral
-import Data.List
 import Data.Maybe_Type
 import Data.Num
 import Data.Ord
@@ -31,7 +30,7 @@ unI32 (I32 x) = x
 -- Do sign extension by shifting, check for overflow/underflow
 i32 :: Int -> Int32
 i32 w = if n == 0 then I32 w else
-        if w' == w then I32 w' else _overflowError
+        if _wantOverflow && w' /= w then _overflowError else I32 w'
   where n = _wordSize `primIntSub` 32
         w' = (w `primIntShl` n) `primIntShr` n
 
@@ -57,14 +56,17 @@ instance Num Int32 where
   (+)  = bin32 primIntAdd
   (-)  = bin32 primIntSub
   (*)  = bin32 primIntMul
-  abs x = x
+  abs = i32 . abs . unI32
   signum x = if x < 0 then -1 else if x > 0 then 1 else 0
   fromInteger i = i32 (_integerToInt i)
+  _fromInt = i32
+  _fromWord = i32 . primWordToInt
 
 instance Integral Int32 where
   quot = bin32 primIntQuot
   rem  = bin32 primIntRem
   toInteger = _intToInteger . unI32
+  _fromIntegral = _fromInt . unI32
 
 instance Bounded Int32 where
   minBound = -maxBound - 1
@@ -111,6 +113,7 @@ instance Bits Int32 where
   bitSizeMaybe _ = Just 32
   bitSize _ = 32
   bit = bitDefault
+  rotate = rotateDefault
   testBit = testBitDefault
   popCount (I32 x) = primWordPopcount (primIntToWord x `primWordAnd` (0xffffffff::Word))
   zeroBits = 0

@@ -1,11 +1,11 @@
--- Copyright 2023 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module Data.Maybe(module Data.Maybe, module Data.Maybe_Type) where
 import qualified Prelude()              -- do not import Prelude
 import Primitives
 import Control.Applicative
 import Control.Error
-import Control.Monad
+import Control.Monad.Internal
 import Control.Monad.Fail
 import Data.Bool
 import Data.Char
@@ -13,7 +13,7 @@ import Data.Eq
 import Data.Function
 import Data.Functor
 import Data.Int.Int
-import Data.List
+import Data.OldList
 import Data.Maybe_Type
 import Data.Monoid.Internal
 import Data.Ord
@@ -44,7 +44,6 @@ instance Applicative Maybe where
   _      <*> _      = Nothing
 
 instance Monad Maybe where
-  return = pure
   Nothing >>= _ = Nothing
   Just a  >>= f = f a
 

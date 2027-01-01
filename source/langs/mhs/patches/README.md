@@ -4,8 +4,8 @@ Every `.diff` here is applied at build time to a copy of
 `source/thirdparty/MicroHs`, and the compiler is rebuilt from the result. The
 vendored tree itself is never modified.
 
-This costs one self-compile of the compiler, measured at 39.7s plus the `cc` of
-the generated C. It is cached: the step reruns only when a patch, `bin/mhs`, or
+This costs one self-compile of the compiler, measured at 7.2s with the JIT
+(`+RTS -j`) plus the `cc` of the generated C. It is cached: the step reruns only when a patch, `bin/mhs`, or
 `mhs-patch-xffi.py` changes. `-DMHS_PATCH_MHS=OFF` skips it and links upstream's
 committed `generated/mhs.c` instead.
 
@@ -28,7 +28,7 @@ running:
 
 ```
 mhs> midiInit
-*** Exception: error: no location: Cannot satisfy constraint: Show (IO Bool)
+no location: error: no instance for (Show (IO Bool))
 ```
 
 `PrintOrRun` has an instance for `IO ()` and one for `Show a`, and `IO Bool`
@@ -42,35 +42,42 @@ This matters here because most of psnd's MIDI API returns a value: `midiInit`,
 bare at the prompt.
 
 The instance that would fix this properly is commented out in
-`lib/System/IO/PrintOrRun.hs` upstream. Enabling it against 0.16.5.0 builds,
-but the prompt then reports `Multiple constraint solutions for: PrintOrRun (IO
+`lib/System/IO/PrintOrRun.hs` upstream, still so at 0.18.8.0. Enabling it
+against 0.16.5.0 built, but the prompt then reported `Multiple constraint solutions for: PrintOrRun (IO
 Bool)`, so that route is closed until instance resolution improves.
 
 Sent upstream; drop this file when it lands.
 
-### `runtime/0001-free-lzma-read-buffer.diff`
+### `0002-refresh-cache-on-change.diff`
 
-`closeb_lzma` frees its buffer only in write mode. In read mode the buffer is
-the whole decompressed input, so every load of LZMA-compressed combinators or
-`.mhscache` leaked 10-20MB. `make test-asan` found it in `mhs_smoke_tests` and
-`mhs_reload_tests`.
+Saves the cache when a module changed, and only then, with LZ77. It also
+drops cached modules the current program does not use, whose instances could
+clash with its own. `mhs_cache.c` can then always pass `-C`. Upstream alternatives
+fall short: plain `-C` rewrites the cache on every run, and `-CR` never saves an
+edit.
 
-To be sent upstream; drop this file when it lands.
+`-DMHS_PATCH_MHS=OFF` builds and the standalone `mhs-midi` variants use the
+unpatched compiler. They still pass `-CR` on a warm cache.
+
+Not sent upstream.
+
+`runtime/` is empty at 0.18.8.0. Its one patch, `0001-free-lzma-read-buffer.diff`,
+fixed a leak in a decompressor that upstream has since replaced with a streaming
+one.
 
 ## Not applied
 
-Three other patches were written against 0.16.5.0 and are in the repository
-root, to be sent upstream. psnd already avoids what they fix, from its own
-side, so carrying them here would only add a second mechanism:
+Two other patches were written against 0.16.5.0. psnd already avoids what they
+fix, from its own side, so carrying them here would only add a second mechanism:
 
 | patch | what it fixes | why psnd does not need it |
 |-|-|-|
-| `patch-mhs-skip-unchanged-cache.diff` | `-C` re-compresses an unchanged `.mhscache` with LZMA, 1.88s per run | `repl.c` passes `-CR` on a warm cache |
 | `patch-mhs-skip-loaded-packages.diff` | `-p` appends another copy of each package per run | `repl.c` passes `-p` only when the cache is cold |
 | `patch-mhs-validate-file-arg.diff` | a module named by path is never invalidated, so edits are ignored | `repl.c` passes the module name and `-i`, which validates correctly |
 
-The last one would also make a file-argument module recompile on every run,
-which is worse than what psnd does now.
+Rechecked at 0.18.8.0: the first problem remains, the second is fixed upstream.
+
+`0002` replaces a third, `patch-mhs-skip-unchanged-cache.diff`.
 
 ## On a version bump
 
@@ -78,8 +85,7 @@ Re-check each applied patch against the new tree before bumping:
 
 ```sh
 cd source/thirdparty/MicroHs
-patch -p1 --dry-run < ../../langs/mhs/patches/0001-interactive-run-and-print.diff
-patch -p1 --dry-run < ../../langs/mhs/patches/runtime/0001-free-lzma-read-buffer.diff
+for p in ../../langs/mhs/patches/*.diff; do patch -p1 -F0 --dry-run < $p; done
 ```
 
 A patch that no longer applies has either been taken upstream, in which case

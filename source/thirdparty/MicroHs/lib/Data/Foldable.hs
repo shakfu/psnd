@@ -45,7 +45,7 @@ import qualified Prelude()              -- do not import Prelude
 import Primitives
 import Control.Applicative(Applicative(..), Alternative(..))
 import Control.Error
-import Control.Monad(Monad(..), MonadPlus(..))
+import Control.Monad.Internal
 import Data.Bool
 import Data.Coerce
 import Data.Either
@@ -55,10 +55,11 @@ import Data.Function
 import Data.Functor.Const
 import Data.Functor.Identity
 import Data.List_Type hiding (concatMap)
-import qualified Data.List as List
+import qualified Data.OldList as List
 import Data.Maybe
 import Data.Monoid
 import Data.Monoid.Internal hiding (Max(..), Min(..))
+import qualified Data.Monoid.Internal as Monoid
 import Data.Num
 import Data.Ord
 import Data.Proxy
@@ -225,6 +226,44 @@ instance Foldable Dual where
     toList (Dual x)    = [x]
 
 -- | @since 4.8.0.0
+instance Foldable Monoid.Min where
+    foldMap            = coerce
+
+    elem               = (. Monoid.getMin) . (==)
+    foldl              = coerce
+    foldl'             = coerce
+    foldl1 _           = Monoid.getMin
+    foldr f z (Monoid.Min x)  = f x z
+    foldr'             = foldr
+    foldr1 _           = Monoid.getMin
+    length _           = 1
+    maximum            = Monoid.getMin
+    minimum            = Monoid.getMin
+    null _             = False
+    product            = Monoid.getMin
+    sum                = Monoid.getMin
+    toList (Monoid.Min x)     = [x]
+
+-- | @since 4.8.0.0
+instance Foldable Monoid.Max where
+    foldMap            = coerce
+
+    elem               = (. Monoid.getMax) . (==)
+    foldl              = coerce
+    foldl'             = coerce
+    foldl1 _           = Monoid.getMax
+    foldr f z (Monoid.Max x)  = f x z
+    foldr'             = foldr
+    foldr1 _           = Monoid.getMax
+    length _           = 1
+    maximum            = Monoid.getMax
+    minimum            = Monoid.getMax
+    null _             = False
+    product            = Monoid.getMax
+    sum                = Monoid.getMax
+    toList (Monoid.Max x)     = [x]
+
+-- | @since 4.8.0.0
 instance Foldable Sum where
     foldMap            = coerce
 
@@ -319,7 +358,7 @@ sequence_ = foldr c (return ())
 asum :: forall (t :: Type -> Type) (f :: Type -> Type) a . (Foldable t, Alternative f) => t (f a) -> f a
 asum = foldr (<|>) empty
 
-msum :: forall (t :: Type -> Type) (m :: Type -> Type) a . (Foldable t, Alternative m, MonadPlus m) => t (m a) -> m a
+msum :: forall (t :: Type -> Type) (m :: Type -> Type) a . (Foldable t, MonadPlus m) => t (m a) -> m a
 msum = asum
 
 concat :: forall (t :: Type -> Type) a . Foldable t => t [a] -> [a]

@@ -3,31 +3,54 @@ module System.IO.Internal(
   BFILE,
   Handle, HandleState(..),
   IOMode(..), ioModeToHMode,
-  mkHandle, unsafeHandle,
-  withHandleRd, withHandleWr, withHandleAny,
-  getHandleState, setHandleState,
+  mkHandle, unsafeHandle, stdHandle,
+  withHandleRd, withHandleWr, withHandleAny, withHandleLocked,
+  getHandleState, getHandleMVar, modifyHandleMVar,
   killHandle,
   addTransducer) where
 import qualified Prelude()
 import Primitives
 import Control.Applicative
 import Control.Error
-import Control.Monad
+import Control.Exception.Internal(mask, onException)
+import Control.Monad.Internal
 import Control.Monad.Fail
 import Data.Bool
 import Data.Char
 import Data.Enum
 import Data.Eq
 import Data.Function
-import Data.IORef
-import Data.List
+import Data.OldList
 import Data.Ord
+import Data.Tuple
 import {-# SOURCE #-} Data.Typeable
 --import Foreign.ForeignPtr  causes import cycle
 import Foreign.Ptr
 import System.IO_Handle
 import System.IO.Unsafe
 import Text.Show
+
+newMVarH :: a -> IO (MVar a)
+newMVarH v = do
+  mv <- primNewEmptyMVar
+  primPutMVar mv v
+  return mv
+
+withMVarH :: MVar a -> (a -> IO b) -> IO b
+withMVarH mv io =
+  mask $ \ restore -> do
+    a <- primTakeMVar mv
+    b <- restore (io a) `onException` primPutMVar mv a
+    primPutMVar mv a
+    return b
+
+modifyMVarH :: MVar a -> (a -> IO (a, b)) -> IO b
+modifyMVarH mv io =
+  mask $ \ restore -> do
+    a <- primTakeMVar mv
+    (a', b) <- restore (io a) `onException` primPutMVar mv a
+    primPutMVar mv a'
+    return b
 
 instance Eq Handle where
   h == h'  =
@@ -52,9 +75,18 @@ ioModeToHMode WriteMode = HWrite
 ioModeToHMode AppendMode = HWrite
 ioModeToHMode ReadWriteMode = HReadWrite
 
-unsafeHandle :: ForeignPtr BFILE -> HandleState -> String -> Handle
+primStdMVar :: forall a . Int -> a -> IO (MVar a)
+primStdMVar = _primitive "IO.stdmvar"
+
+-- The standard handles (0=stdin, 1=stdout, 2=stderr) use the per-engine MVar
+-- from IO.stdmvar.  The runtime knows about these MVars and can serialize them,
+-- which it cannot do with an ordinary MVar.
+stdHandle :: Int -> ForeignPtr BFILE -> (HandleState, BufferMode) -> String -> Handle
+stdHandle idx fp m desc = Handle fp (unsafePerformIO (primStdMVar idx m)) desc
+
+unsafeHandle :: ForeignPtr BFILE -> (HandleState, BufferMode) -> String -> Handle
 unsafeHandle fp m desc = unsafePerformIO $ do
-  st <- newIORef m
+  st <- newMVarH m
   return (Handle fp st desc)
 
 withHandle :: Handle -> (Ptr BFILE -> IO a) -> IO a
@@ -63,10 +95,10 @@ withHandle (Handle fp _ _) io = do
   seq fp (return a)  -- hold on to fp so it's not gc():ed
 
 withHandleM :: [HandleState] -> Handle -> (Ptr BFILE -> IO a) -> IO a
-withHandleM ms h@(Handle _ st _) io = do
-  m <- readIORef st
-  unless (m `elem` ms) (error "Bad Handle mode")
-  withHandle h io
+withHandleM ms h@(Handle _ st _) io =
+  withMVarH st $ \ (m,_) -> do
+    unless (m `elem` ms) (error "Bad Handle mode")
+    withHandle h io
 
 withHandleRd :: Handle -> (Ptr BFILE -> IO a) -> IO a
 withHandleRd = withHandleM [HRead, HReadWrite]
@@ -77,11 +109,19 @@ withHandleWr = withHandleM [HWrite, HReadWrite]
 withHandleAny :: Handle -> (Ptr BFILE -> IO a) -> IO a
 withHandleAny = withHandle
 
-getHandleState :: Handle -> IO HandleState
-getHandleState (Handle _ st _) = readIORef st
+withHandleLocked :: Handle -> (HandleState -> Ptr BFILE -> IO a) -> IO a
+withHandleLocked h@(Handle _ st _) io =
+  withMVarH st $ \ (m,_) ->
+    withHandle h (io m)
 
-setHandleState :: Handle -> HandleState -> IO ()
-setHandleState (Handle _ st _) m = writeIORef st m
+getHandleMVar :: Handle -> IO (HandleState, BufferMode)
+getHandleMVar (Handle _ st _) = primReadMVar st
+
+getHandleState :: Handle -> IO HandleState
+getHandleState h = fst <$> getHandleMVar h
+
+modifyHandleMVar :: Handle -> ((HandleState, BufferMode) -> IO ((HandleState, BufferMode), a)) -> IO a
+modifyHandleMVar (Handle _ st _) = modifyMVarH st
 
 foreign import ccall "&closeb" c_close :: FunPtr (Ptr BFILE -> IO ())
 
@@ -91,14 +131,14 @@ primSetDesc = _primitive "fpstr"
 -}
 
 -- Create a Handle with the appropriate finalizer.
-mkHandle :: [Char] -> Ptr BFILE -> HandleState -> IO Handle
+mkHandle :: [Char] -> Ptr BFILE -> (HandleState, BufferMode) -> IO Handle
 mkHandle desc p mode = do
   fp <- primNewForeignPtr p
   primAddFinalizer c_close fp
 {-
   primSetDesc desc fp
 -}
-  rmode <- newIORef mode
+  rmode <- newMVarH mode
   return (Handle fp rmode desc)
 
 -- When a handle is closed, we must remove the c_close finalizer.
@@ -108,27 +148,29 @@ killHandle (Handle fp _ _) =
 
 addTransducer :: (Ptr BFILE -> IO (Ptr BFILE)) -> Handle -> IO Handle
 addTransducer trans h@(Handle _ st desc) =
-  withHandle h $ \ p -> do        -- unwrap handle
-    p' <- trans p                 -- add transducer
-    mode <- readIORef st
-    killHandle h                  -- old handle should not be finalized,
-    mkHandle ("trans-" ++ desc) p' mode         --   because the new handle will do that
+  withMVarH st $ \ mode ->
+    withHandle h $ \ p -> do        -- unwrap handle
+      p' <- trans p                 -- add transducer
+      killHandle h                  -- old handle should not be finalized,
+      mkHandle ("trans-" ++ desc) p' mode         --   because the new handle will do that
 
 ----------------------------------------
 
 instance Functor IO where
-  fmap f ioa   = ioa `primBind` \ a -> primReturn (f a)
+  fmap f ioa       = ioa `primBind` \ a -> primReturn (f a)
+  a <$ iob         = iob `primThen` primReturn a
 
 instance Applicative IO where
-  pure         = primReturn
-  (*>)         = primThen
-  (<*>)        = ap
+  pure             = primReturn
+  iof <*> ioa      = iof `primBind` \ f -> ioa `primBind` \ a -> primReturn (f a)
+  (*>)             = primThen
+  ioa <* iob       = ioa `primBind` \ a -> iob `primThen` primReturn a
+  liftA2 f ioa iob = ioa `primBind` \ a -> iob `primBind` \ b -> primReturn (f a b)
 
 instance Monad IO where
-  (>>=)        = primBind
-  (>>)         = primThen
-  return       = primReturn
+  (>>=)            = primBind
+  (>>)             = primThen
+  return           = primReturn
 
 instance MonadFail IO where
   fail         = error
-

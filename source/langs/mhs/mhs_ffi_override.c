@@ -17,10 +17,10 @@
 #include "vfs.h"
 
 /* Original FFI functions (renamed in eval.c) */
-extern from_t mhs_fopen_orig(int s);
-extern from_t mhs_opendir_orig(int s);
-extern from_t mhs_readdir_orig(int s);
-extern from_t mhs_closedir_orig(int s);
+extern from_t mhs_fopen_orig(struct engine *eng, int s);
+extern from_t mhs_opendir_orig(struct engine *eng, int s);
+extern from_t mhs_readdir_orig(struct engine *eng, int s);
+extern from_t mhs_closedir_orig(struct engine *eng, int s);
 
 /*
  * Override mhs_fopen to use VFS-aware file opening.
@@ -30,64 +30,64 @@ extern from_t mhs_closedir_orig(int s);
  * falling back to the real filesystem.
  *
  * The FFI calling convention (from eval.c):
- *   - mhs_to_Ptr(s, 0) = path (const char*)
- *   - mhs_to_Ptr(s, 1) = mode (const char*)
- *   - mhs_from_Ptr(s, 2, result) = return FILE*
+ *   - mhs_to_Ptr(eng, s, 0) = path (const char*)
+ *   - mhs_to_Ptr(eng, s, 1) = mode (const char*)
+ *   - mhs_from_Ptr(eng, s, 2, result) = return FILE*
  */
-from_t mhs_fopen(int s) {
-    const char* path = mhs_to_Ptr(s, 0);
-    const char* mode = mhs_to_Ptr(s, 1);
+from_t mhs_fopen(struct engine *eng, int s) {
+    const char* path = mhs_to_Ptr(eng, s, 0);
+    const char* mode = mhs_to_Ptr(eng, s, 1);
 
     /* Use VFS fopen which checks embedded files first */
     FILE* result = vfs_fopen(path, mode);
 
-    return mhs_from_Ptr(s, 2, result);
+    return mhs_from_Ptr(eng, s, 2, result);
 }
 
 /*
  * Override mhs_opendir to use VFS-aware directory opening.
  *
  * The FFI calling convention:
- *   - mhs_to_Ptr(s, 0) = path (const char*)
- *   - mhs_from_Ptr(s, 1, result) = return DIR*
+ *   - mhs_to_Ptr(eng, s, 0) = path (const char*)
+ *   - mhs_from_Ptr(eng, s, 1, result) = return DIR*
  */
-from_t mhs_opendir(int s) {
-    const char* path = mhs_to_Ptr(s, 0);
+from_t mhs_opendir(struct engine *eng, int s) {
+    const char* path = mhs_to_Ptr(eng, s, 0);
 
     /* Use VFS opendir which checks virtual directories first */
     DIR* result = vfs_opendir(path);
 
-    return mhs_from_Ptr(s, 1, result);
+    return mhs_from_Ptr(eng, s, 1, result);
 }
 
 /*
  * Override mhs_readdir to use VFS-aware directory reading.
  *
  * The FFI calling convention:
- *   - mhs_to_Ptr(s, 0) = dirp (DIR*)
- *   - mhs_from_Ptr(s, 1, result) = return struct dirent*
+ *   - mhs_to_Ptr(eng, s, 0) = dirp (DIR*)
+ *   - mhs_from_Ptr(eng, s, 1, result) = return struct dirent*
  */
-from_t mhs_readdir(int s) {
-    DIR* dirp = mhs_to_Ptr(s, 0);
+from_t mhs_readdir(struct engine *eng, int s) {
+    DIR* dirp = mhs_to_Ptr(eng, s, 0);
 
     /* Use VFS readdir which handles virtual directories */
     struct dirent* result = vfs_readdir(dirp);
 
-    return mhs_from_Ptr(s, 1, result);
+    return mhs_from_Ptr(eng, s, 1, result);
 }
 
 /*
  * Override mhs_closedir to use VFS-aware directory closing.
  *
  * The FFI calling convention:
- *   - mhs_to_Ptr(s, 0) = dirp (DIR*)
- *   - mhs_from_Int(s, 1, result) = return int
+ *   - mhs_to_Ptr(eng, s, 0) = dirp (DIR*)
+ *   - mhs_from_Int(eng, s, 1, result) = return int
  */
-from_t mhs_closedir(int s) {
-    DIR* dirp = mhs_to_Ptr(s, 0);
+from_t mhs_closedir(struct engine *eng, int s) {
+    DIR* dirp = mhs_to_Ptr(eng, s, 0);
 
     /* Use VFS closedir which handles virtual directories */
     int result = vfs_closedir(dirp);
 
-    return mhs_from_Int(s, 1, result);
+    return mhs_from_Int(eng, s, 1, result);
 }

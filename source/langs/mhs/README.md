@@ -45,18 +45,33 @@ The following MIDI modules are available:
 |--------|---------|-------------|
 | `ENABLE_MHS_INTEGRATION` | ON | Enable MHS in psnd binary |
 | `MHS_EMBED_MODE` | PKG_ZSTD | Embedding mode (see below) |
+| `MHS_ALLOW_UNCOMPRESSED` | OFF | Allow the disabled `PKG` and `SRC` modes |
 | `MHS_ENABLE_COMPILATION` | ON | Enable -o compilation support |
 | `BUILD_MHS_STANDALONE` | ON | Build standalone mhs-midi executables |
 | `BUILD_MHS_PKG_VARIANTS` | OFF | Build package-based standalone variants |
 
 ### Embedding Modes (MHS_EMBED_MODE)
 
-| Mode | Startup | Binary Size | Description |
-|------|---------|-------------|-------------|
-| `PKG_ZSTD` | ~2s | ~5.7MB | Precompiled packages + zstd (default) |
-| `PKG` | ~2s | ~6MB | Precompiled packages, no compression |
-| `SRC_ZSTD` | ~17s | ~4MB | Compressed .hs sources |
-| `SRC` | ~17s | ~5MB | Uncompressed .hs sources |
+Use `PKG_ZSTD`, the default. `PKG` and `SRC` are disabled: selecting one stops the configure step unless `MHS_ALLOW_UNCOMPRESSED=ON`.
+
+| Mode | First run | Later runs | Binary Size | Description |
+|------|-----------|------------|-------------|-------------|
+| `PKG_ZSTD` | ~1s | ~0.5s | ~9.8MB | Precompiled packages + zstd (default, recommended) |
+| `PKG` | ~1s | ~0.5s | ~20.6MB | Disabled. Precompiled packages, no compression |
+| `SRC_ZSTD` | **~9s** | ~0.5s | ~9.1MB | Compressed .hs sources |
+| `SRC` | **~9s** | ~0.5s | ~21.2MB | Disabled. Uncompressed .hs sources |
+
+Measured on Apple Silicon with the default build type (`RelWithDebInfo`), running a small program. A `Release` build is ~1MB smaller.
+
+`SRC_ZSTD` saves ~0.7MB (7%) over `PKG_ZSTD`. `PKG` and `SRC` add ~11MB and start no faster.
+
+`SRC` and `SRC_ZSTD` compile the MicroHs libraries on the first run and cache the result. All programs share that cache, so a new program does not repeat the ~9s. These do:
+
+- a new or rebuilt `psnd`
+- different compiler flags, such as `-D` or `-i`; each set has its own cache
+- a deleted cache, by hand or by psnd's cleanup (30 days unused, or over 50MB in total)
+
+If psnd has no writable cache folder, every run takes ~9s. Use `PKG_ZSTD` for CI jobs and containers that start with an empty cache.
 
 ### Compilation Support (MHS_ENABLE_COMPILATION)
 
@@ -74,20 +89,20 @@ When `MHS_ENABLE_COMPILATION=OFF`:
 
 The easiest way to build different MHS variants:
 
-| Target | Binary Size | MHS Startup | Compilation | Description |
-|--------|-------------|-------------|-------------|-------------|
-| `make` | ~5.7MB | ~2s | Yes | Full MHS with PKG_ZSTD + compilation |
-| `make mhs-small` | ~4.5MB | ~2s | No | No `-o` executable support |
-| `make mhs-src` | ~4.1MB | ~17s | Yes | Source embedding (slower startup) |
-| `make mhs-src-small` | ~2.9MB | ~17s | No | Smallest with MHS |
-| `make no-mhs` | ~2.1MB | N/A | N/A | MHS disabled entirely |
+| Target | Binary Size | First run | Later runs | Compilation | Description |
+|--------|-------------|-----------|------------|-------------|-------------|
+| `make` | ~9.8MB | ~1s | ~0.5s | Yes | Recommended. Full MHS with PKG_ZSTD + compilation |
+| `make mhs-small` | ~8.5MB | ~1s | ~0.5s | No | No `-o` executable support |
+| `make mhs-src` | ~9.1MB | **~9s** | ~0.5s | Yes | Source embedding |
+| `make mhs-src-small` | ~7.8MB | **~9s** | ~0.5s | No | Smallest with MHS |
+| `make no-mhs` | ~6.3MB | N/A | N/A | N/A | MHS disabled entirely |
 
 ### CMake Commands
 
 For more control, use CMake directly:
 
 ```bash
-# Standard psnd build (PKG_ZSTD + compilation)
+# Recommended psnd build (PKG_ZSTD + compilation)
 cmake ..
 make
 
@@ -95,11 +110,11 @@ make
 cmake -DMHS_ENABLE_COMPILATION=OFF ..
 make
 
-# Use source embedding (smaller but slower startup)
+# Use source embedding (smaller binary, ~9s first run)
 cmake -DMHS_EMBED_MODE=SRC_ZSTD ..
 make
 
-# Smallest binary (source mode, no compilation)
+# Smallest binary (source mode, no compilation, ~9s first run)
 cmake -DMHS_EMBED_MODE=SRC_ZSTD -DMHS_ENABLE_COMPILATION=OFF ..
 make
 
@@ -118,8 +133,8 @@ make
 
 When built with `ENABLE_MHS_INTEGRATION=ON` (default), MHS is embedded into the psnd binary using VFS with zstd compression:
 
-- **Binary size**: ~5.7 MB (includes all MHS libraries)
-- **Startup time**: ~2 seconds
+- **Binary size**: ~9.8 MB (includes all MHS libraries)
+- **Startup time**: ~1 second on the first run, ~0.5 seconds later
 - **Self-contained**: No external dependencies required
 
 The psnd binary uses precompiled `.pkg` files with zstd compression for optimal startup time.
@@ -128,13 +143,15 @@ The psnd binary uses precompiled `.pkg` files with zstd compression for optimal 
 
 For development and testing, standalone binaries can be built:
 
-| Variant | Binary Size | Startup Time | Description |
-|---------|-------------|--------------|-------------|
-| `mhs-midi` | ~1.0 MB | ~17s | Basic REPL (requires MHSDIR) |
-| `mhs-midi-src` | ~2.4 MB | ~17s | Embedded .hs source files |
-| `mhs-midi-src-zstd` | ~1.5 MB | ~17s | Compressed .hs sources |
-| `mhs-midi-pkg` | ~3.7 MB | ~2s | Precompiled .pkg files |
-| `mhs-midi-pkg-zstd` | ~3.1 MB | ~2s | Compressed .pkg files |
+| Variant | Binary Size | First run | Later runs | Description |
+|---------|-------------|-----------|------------|-------------|
+| `mhs-midi` | ~1.3 MB | ~10s | ~1s | No embedded libraries; reads them from the source tree |
+| `mhs-midi-src` | ~15.5 MB | ~10s | ~0.2s | Embedded .hs source files |
+| `mhs-midi-src-zstd` | ~3.5 MB | ~10s | ~0.2s | Compressed .hs sources |
+| `mhs-midi-pkg` | ~15.0 MB | ~2.7s | ~0.3s | Precompiled .pkg files |
+| `mhs-midi-pkg-zstd` | ~4.1 MB | ~2.5s | ~0.3s | Compressed .pkg files |
+
+These programs keep their cache in `.mhscache` in the current directory, so the first run in each directory is slow.
 
 **Note**: Package variants (`-pkg`, `-pkg-zstd`) require `BUILD_MHS_PKG_VARIANTS=ON`.
 
@@ -348,8 +365,8 @@ Check that VFS is initialized and MHSDIR is set correctly. Enable `VFS_DEBUG=1` 
 ### Compilation fails with "no such file"
 For executable output, files must be extracted to temp. Check that `vfs_extract_to_temp()` succeeds.
 
-### Slow startup (~17s)
-You're using source mode instead of package mode. Ensure `VFS_USE_PKG` is defined and packages are embedded.
+### Slow first run (~9s)
+This psnd was built with `MHS_EMBED_MODE=SRC_ZSTD` (or `SRC`), which compiles the libraries on the first run (see [Embedding Modes](#embedding-modes-mhs_embed_mode)). Rebuild with `PKG_ZSTD` to avoid it. If every run is slow, check that the cache folder is writable.
 
 ### "Compilation to executable is disabled"
 This psnd was built with `MHS_ENABLE_COMPILATION=OFF` (smaller binary). Use `-o file.c` to output C code, or rebuild with `make` or `cmake -DMHS_ENABLE_COMPILATION=ON ..`.

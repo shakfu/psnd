@@ -145,6 +145,16 @@ if(NOT EXISTS ${MHS_COMPILER})
     endif()
 endif()
 
+# eval.c calls into the assembly evaluator, so every target that compiles one
+# needs the other. The file is empty on architectures without an evaluator.
+enable_language(ASM)
+set(MHS_EVAL_ASM ${MHS_RUNTIME}/eval_asm.S)
+if(PSND_ENABLE_ASAN)
+    # eval.c turns the evaluator off when it sees a sanitizer. The ASAN flags
+    # are not in CMAKE_ASM_FLAGS, so the .S file has to be told.
+    set_source_files_properties(${MHS_EVAL_ASM} PROPERTIES COMPILE_DEFINITIONS WANT_ASM=0)
+endif()
+
 # Verify MicroHs compiler exists after build attempt
 if(NOT EXISTS ${MHS_COMPILER})
     message(FATAL_ERROR "MicroHs compiler not found at ${MHS_COMPILER}")
@@ -162,17 +172,25 @@ if(ENABLE_MHS_INTEGRATION)
 #
 # Options:
 #   MHS_EMBED_MODE - Choose embedding mode:
-#     PKG_ZSTD (default) - Precompiled packages + zstd compression (~2s startup)
-#     PKG                - Precompiled packages, no compression (~2s startup)
-#     SRC_ZSTD           - Compressed .hs sources (~17s startup, smaller binary)
-#     SRC                - Uncompressed .hs sources (~17s startup)
+#     PKG_ZSTD (default, recommended) - Precompiled packages + zstd
+#     SRC_ZSTD           - Compressed .hs sources, ~0.7MB smaller than PKG_ZSTD
+#     PKG, SRC           - The same without compression, ~11MB larger. Disabled
+#                          unless MHS_ALLOW_UNCOMPRESSED=ON.
+#   The SRC modes compile the libraries on the first run: ~9s against ~1s.
+#   Later runs take ~0.5s in every mode. README.md lists what repeats the ~9s.
 #
 #   MHS_ENABLE_COMPILATION - Enable compilation to standalone executables:
 #     ON (default)       - Embed libremidi/libmidi_ffi for -o support
 #     OFF                - No library embedding, smaller binary, no -o support
 
-set(MHS_EMBED_MODE "PKG_ZSTD" CACHE STRING "MHS embedding mode: PKG_ZSTD, PKG, SRC_ZSTD, SRC")
-set_property(CACHE MHS_EMBED_MODE PROPERTY STRINGS "PKG_ZSTD" "PKG" "SRC_ZSTD" "SRC")
+set(MHS_EMBED_MODE "PKG_ZSTD" CACHE STRING "MHS embedding mode: PKG_ZSTD (recommended) or SRC_ZSTD (first run takes ~9s)")
+option(MHS_ALLOW_UNCOMPRESSED "Allow the disabled MHS_EMBED_MODE values PKG and SRC" OFF)
+mark_as_advanced(MHS_ALLOW_UNCOMPRESSED)
+if(MHS_ALLOW_UNCOMPRESSED)
+    set_property(CACHE MHS_EMBED_MODE PROPERTY STRINGS "PKG_ZSTD" "SRC_ZSTD" "PKG" "SRC")
+else()
+    set_property(CACHE MHS_EMBED_MODE PROPERTY STRINGS "PKG_ZSTD" "SRC_ZSTD")
+endif()
 
 option(MHS_ENABLE_COMPILATION "Enable MHS compilation to executable (embeds MIDI libraries)" ON)
 
@@ -193,11 +211,19 @@ elseif(MHS_EMBED_MODE STREQUAL "SRC")
     set(PSND_MHS_USE_PKG FALSE CACHE INTERNAL "MHS uses package mode")
     set(PSND_MHS_USE_ZSTD FALSE)
 else()
-    message(FATAL_ERROR "Invalid MHS_EMBED_MODE: ${MHS_EMBED_MODE}. Use PKG_ZSTD, PKG, SRC_ZSTD, or SRC")
+    message(FATAL_ERROR "Invalid MHS_EMBED_MODE: ${MHS_EMBED_MODE}. Use PKG_ZSTD or SRC_ZSTD")
+endif()
+
+if(NOT PSND_MHS_USE_ZSTD AND NOT MHS_ALLOW_UNCOMPRESSED)
+    message(FATAL_ERROR "MHS_EMBED_MODE=${MHS_EMBED_MODE} is disabled: it makes psnd ~11MB larger and starts no faster. "
+        "Use -DMHS_EMBED_MODE=${MHS_EMBED_MODE}_ZSTD, or add -DMHS_ALLOW_UNCOMPRESSED=ON to build it anyway.")
 endif()
 
 # Check for zstd availability if needed
 if(PSND_MHS_USE_ZSTD AND NOT EXISTS "${ZSTD_DIR}/zstd.c")
+    if(NOT MHS_ALLOW_UNCOMPRESSED)
+        message(FATAL_ERROR "MHS: zstd not found at ${ZSTD_DIR}. Restore it, or add -DMHS_ALLOW_UNCOMPRESSED=ON to embed uncompressed.")
+    endif()
     message(WARNING "MHS: zstd requested but not found at ${ZSTD_DIR}, falling back to uncompressed")
     set(PSND_MHS_USE_ZSTD FALSE)
     if(PSND_MHS_USE_PKG)
@@ -210,16 +236,17 @@ endif()
 # Report configuration
 if(PSND_MHS_USE_PKG)
     if(PSND_MHS_USE_ZSTD)
-        message(STATUS "MHS psnd: PKG_ZSTD mode (precompiled packages + zstd, ~2s startup)")
+        message(STATUS "MHS psnd: PKG_ZSTD mode (precompiled packages + zstd)")
     else()
-        message(STATUS "MHS psnd: PKG mode (precompiled packages, ~2s startup)")
+        message(STATUS "MHS psnd: PKG mode (precompiled packages)")
     endif()
 else()
     if(PSND_MHS_USE_ZSTD)
-        message(STATUS "MHS psnd: SRC_ZSTD mode (compressed sources, ~17s startup)")
+        message(STATUS "MHS psnd: SRC_ZSTD mode (compressed sources)")
     else()
-        message(STATUS "MHS psnd: SRC mode (uncompressed sources, ~17s startup)")
+        message(STATUS "MHS psnd: SRC mode (uncompressed sources)")
     endif()
+    message(STATUS "MHS psnd: first run compiles the libraries (~9s); later runs use the cache (~0.5s)")
 endif()
 
 if(MHS_ENABLE_COMPILATION)
@@ -244,7 +271,8 @@ endif()
 # With local patches, the compiler program is rebuilt first: the vendored tree
 # is copied, the patches are applied to the copy, and bin/mhs compiles
 # MicroHs.Main from it. The vendored tree is never modified. That costs one
-# self-compile, ~40s, and reruns only when a patch or bin/mhs changes.
+# self-compile, ~7s with the JIT (+RTS -j), and reruns only when a patch or
+# bin/mhs changes.
 #
 # Every step belongs to one rule. A shared intermediate consumed by two targets
 # is what makes the Makefile generator duplicate a recipe and run it twice
@@ -272,7 +300,7 @@ if(MHS_PATCH_MHS AND MHS_PATCH_FILES)
         # before the copy above creates it.
         COMMAND ${CMAKE_COMMAND} -E chdir ${MHS_PATCHED_DIR}
             ${CMAKE_COMMAND} -E env "MHSDIR=${MHS_PATCHED_DIR}"
-            ${MHS_COMPILER} -z -i -imhs -isrc -ilib
+            ${MHS_COMPILER} +RTS -j -RTS -z -i -imhs -isrc -ilib -ilib/libmhs
             MicroHs.Main -o ${MHS_SELF_COMPILED_C}
         COMMAND ${Python3_EXECUTABLE} ${MHS_SCRIPTS_DIR}/mhs-patch-xffi.py
             ${MHS_SELF_COMPILED_C}
@@ -319,6 +347,7 @@ set(MHS_IMPL_SOURCES
 set(MHS_RUNTIME_SOURCES
     ${CMAKE_CURRENT_BINARY_DIR}/mhs_psnd.c
     ${CMAKE_CURRENT_BINARY_DIR}/eval_psnd.c
+    ${MHS_EVAL_ASM}
     ${CMAKE_CURRENT_SOURCE_DIR}/mhs_ffi_override.c
     ${CMAKE_CURRENT_SOURCE_DIR}/midi_ffi_wrappers.c
     ${CMAKE_CURRENT_SOURCE_DIR}/vfs.c
@@ -371,7 +400,7 @@ if(NOT MHS_ENABLE_COMPILATION)
     target_compile_definitions(mhs_runtime PRIVATE MHS_EMBEDDED_HEADER="${PSND_HEADER_FILE}")
 endif()
 
-target_link_libraries(mhs_runtime PUBLIC midi_ffi_psnd)
+target_link_libraries(mhs_runtime PUBLIC midi_ffi_psnd Threads::Threads)
 
 # ==============================================================================
 # Embedded Header Generation for psnd
@@ -514,6 +543,7 @@ psnd_register_language(
         ${MHS_RUNTIME}
     REPL_SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/repl.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/mhs_cache.c
         ${CMAKE_CURRENT_SOURCE_DIR}/dispatch.c
     REGISTER_SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/register.c
@@ -541,7 +571,7 @@ target_include_directories(midi_ffi PRIVATE
     ${CMAKE_SOURCE_DIR}/source/thirdparty/libremidi/include
     ${PSND_ROOT_DIR}/source/core/shared/music
 )
-# Note: music_theory is part of the shared library
+target_link_libraries(midi_ffi PUBLIC music_theory libremidi)
 
 # Platform-specific dependencies for midi_ffi
 if(APPLE)
@@ -576,7 +606,8 @@ function(add_mhs_midi_example NAME MODULE)
             -C
             -o${C_OUTPUT}
         DEPENDS ${HS_SOURCE} ${MIDI_LIB_DIR}/Midi.hs ${MIDI_LIB_DIR}/Music.hs ${MIDI_LIB_DIR}/MusicPerform.hs ${MIDI_LIB_DIR}/Async.hs
-        WORKING_DIRECTORY ${MHS_DIR}
+        # -C writes .mhscache here; keep it out of the vendored tree
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
         COMMENT "Compiling ${MODULE}.hs with MicroHs"
         VERBATIM
     )
@@ -594,11 +625,13 @@ function(add_mhs_midi_example NAME MODULE)
     # Link with MicroHs runtime, FFI, and libremidi
     target_sources(${NAME} PRIVATE
         ${MHS_RUNTIME}/eval.c
+        ${MHS_EVAL_ASM}
         ${MHS_RUNTIME}/main.c
     )
 
     target_link_libraries(${NAME} PRIVATE
         midi_ffi
+        Threads::Threads
         m
     )
 
@@ -691,6 +724,7 @@ add_executable(mhs-midi
     ${CMAKE_CURRENT_SOURCE_DIR}/midi_ffi_wrappers.c
     ${CMAKE_CURRENT_SOURCE_DIR}/midi_ffi.c
     ${MHS_RUNTIME}/eval.c
+    ${MHS_EVAL_ASM}
 )
 
 target_include_directories(mhs-midi PRIVATE
@@ -698,6 +732,12 @@ target_include_directories(mhs-midi PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/source/thirdparty/libremidi/include
     ${PSND_ROOT_DIR}/source/core/shared/music
+)
+
+# Library locations when mhs-midi runs from a build tree
+target_compile_definitions(mhs-midi PRIVATE
+    MHS_SOURCE_MHSDIR="${MHS_DIR}"
+    MHS_SOURCE_MIDI_LIB="${CMAKE_CURRENT_SOURCE_DIR}/lib"
 )
 
 # Platform-specific runtime includes
@@ -710,6 +750,7 @@ endif()
 target_link_libraries(mhs-midi PRIVATE
     music_theory
     libremidi
+    Threads::Threads
 )
 
 # Platform-specific dependencies
@@ -921,10 +962,11 @@ set(MHS_DATA_DIR "${BASE_DIR}/packages/mhs-${MHS_VERSION}/data")
 add_custom_command(
     OUTPUT ${LOCAL_MCABAL_STAMP}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${LOCAL_MCABAL}/bin
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${LOCAL_MCABAL}/libexec
     COMMAND ${CMAKE_COMMAND} -E make_directory ${BASE_DIR}/packages
     COMMAND ${CMAKE_COMMAND} -E make_directory ${MHS_DATA_DIR}/src/runtime
     COMMAND ${CMAKE_COMMAND} -E copy ${MHS_DIR}/bin/mhs ${LOCAL_MCABAL}/bin/
-    COMMAND ${CMAKE_COMMAND} -E copy ${MHS_DIR}/bin/cpphs ${LOCAL_MCABAL}/bin/
+    COMMAND ${CMAKE_COMMAND} -E copy ${MHS_DIR}/libexec/cpphs ${LOCAL_MCABAL}/libexec/
     COMMAND ${CMAKE_COMMAND} -E copy ${MHS_DIR}/bin/mcabal ${LOCAL_MCABAL}/bin/
     COMMAND ${CMAKE_COMMAND} -E env "MHSDIR=${MHS_DIR}"
         ${MHS_COMPILER} -Q ${DIST_BASE_PKG} ${BASE_DIR}
@@ -938,7 +980,9 @@ add_custom_command(
 add_custom_target(mhs-local-install DEPENDS ${LOCAL_MCABAL_STAMP})
 add_dependencies(mhs-local-install mhs-base-pkg)
 
-# Generate music.pkg
+# Generate music.pkg. -pbase takes base from the installed package. Without it
+# mhs compiles base from source into music.pkg, and loading both packages fails
+# with "Duplicate instance".
 set(MUSIC_PKG ${CMAKE_CURRENT_BINARY_DIR}/music-0.1.0.pkg)
 set(MUSIC_PKG_SOURCES
     ${MIDI_LIB_DIR}/Async.hs
@@ -950,15 +994,16 @@ set(MUSIC_PKG_SOURCES
 add_custom_command(
     OUTPUT ${MUSIC_PKG}
     COMMAND ${CMAKE_COMMAND} -E env "MHSDIR=${MHS_DIR}"
-        ${MHS_COMPILER} -Pmusic-0.1.0 -i${MIDI_LIB_DIR}
+        ${MHS_COMPILER} -Pmusic-0.1.0 -a${BASE_DIR} -pbase -i${MIDI_LIB_DIR}
         Async Midi MidiPerform Music MusicPerform
         -o ${MUSIC_PKG}
-    DEPENDS ${MUSIC_PKG_SOURCES}
+    DEPENDS ${MUSIC_PKG_SOURCES} ${MHS_COMPILER}
     WORKING_DIRECTORY ${MHS_DIR}
     COMMENT "Building music-0.1.0.pkg"
     VERBATIM
 )
 add_custom_target(mhs-music-pkg DEPENDS ${MUSIC_PKG})
+add_dependencies(mhs-music-pkg mhs-local-install)
 
 # mhs-midi-pkg: uncompressed package embedding
 # Uses mhs_embedded_pkgs.h (expected by vfs.c VFS_USE_PKG mode)
@@ -1045,6 +1090,7 @@ function(add_mhs_standalone_variant TARGET_NAME HEADER_TARGET)
     set(VARIANT_SOURCES
         ${CMAKE_CURRENT_BINARY_DIR}/mhs_standalone.c
         ${CMAKE_CURRENT_BINARY_DIR}/eval_vfs.c
+        ${MHS_EVAL_ASM}
         ${CMAKE_CURRENT_SOURCE_DIR}/mhs_midi_standalone_main.c
         ${CMAKE_CURRENT_SOURCE_DIR}/midi_ffi_wrappers.c
         ${CMAKE_CURRENT_SOURCE_DIR}/mhs_ffi_override.c
@@ -1087,6 +1133,7 @@ function(add_mhs_standalone_variant TARGET_NAME HEADER_TARGET)
     target_link_libraries(${TARGET_NAME} PRIVATE
         music_theory
         libremidi
+        Threads::Threads
         m
     )
 
@@ -1199,7 +1246,7 @@ install(DIRECTORY ${MHS_LIB}/
 install(DIRECTORY ${MHS_RUNTIME}/
     DESTINATION share/mhs-midi/MicroHs/src/runtime
     COMPONENT mhs-midi
-    FILES_MATCHING PATTERN "*.c" PATTERN "*.h"
+    FILES_MATCHING PATTERN "*.c" PATTERN "*.h" PATTERN "*.S"
 )
 
 # Install MIDI Haskell library files

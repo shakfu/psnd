@@ -7,17 +7,19 @@ module MicroHs.Lex(
   interpSkip,
   ) where
 import qualified Prelude(); import MHSPrelude hiding(lex)
+import Data.ByteString.Char8(ByteString, pack)
 import Data.Char
 import Data.List
-import Data.Maybe (fromJust)
+import Data.Maybe (fromJust, fromMaybe)
+import MicroHs.Error(mhsErrorLoc)
 import MicroHs.Ident
-import Text.ParserComb(TokenMachine(..))
-import Text.PrettyPrint.HughesPJLiteClass(prettyShow)
+import Mhs.Text.ParserComb(TokenMachine(..))
 --import Debug.Trace
 
 data Token
   = TIdent  SLoc [String] String  -- identifier
   | TString SLoc String           -- String literal
+  | TBStr   SLoc ByteString       -- ByteString literal ("xxx"#)
   | TQual   SLoc [String]         -- qualified literal
   | TChar   SLoc Char             -- Char literal
   | TInt    SLoc Integer          -- Integer literal
@@ -47,6 +49,7 @@ instance Show Token where
 showToken :: Token -> String
 showToken (TIdent _ ss s) = intercalate "." (ss ++ [s])
 showToken (TString _ s) = show s
+showToken (TBStr _ s) = show s
 showToken (TQual _ ss) = concatMap (++ ".") ss
 showToken (TChar _ c) = show c
 showToken (TInt _ i) = show i
@@ -55,13 +58,21 @@ showToken (TSpec _ c) | c == '<' = "{ layout"
                       | c == '>' = "} layout"
                       | c == 'L' = "(#"
                       | c == 'R' = "#)"
-                      | otherwise = ['S',c]
+                      | c == 'I' = "literal"
+                      | otherwise = [c]
 showToken (TError _ s) = s
 showToken (TBrace _) = "TBrace"
 showToken (TIndent _) = "TIndent"
 showToken (TPragma _ s) = "{-# " ++ s ++ " #-}"
 showToken (TEnd _) = "EOF"
 showToken (TRaw _) = "TRaw"
+
+-- Lex an operator (a sequence of operator characters)
+lexOper :: SLoc -> String -> [Token]
+lexOper loc (d:cs) =
+  case span isOperChar cs of
+    (ds, rs) -> TIdent loc [] (d:ds) : lex (addCol loc $ 1 + length ds) rs
+lexOper loc [] = lex loc []
 
 incrLine :: SLoc -> SLoc
 incrLine (SLoc f l _) = let l' = l+1 in seq l' (SLoc f l' 1)
@@ -93,34 +104,57 @@ lex loc ('-':'-':cs) | isComm rs = skipLine (addCol loc $ 2+length ds) cs
     (ds, rs) = span (== '-') cs
     isComm [] = True
     isComm (d:_) = not (isOperChar d)
-lex loc ('s':'"':'"':'"':cs) = lexLitStr loc (addCol loc 4) (mkInterp loc) isTrip   multiLine interpSkip cs
-lex loc ('s':'"':        cs) = lexLitStr loc (addCol loc 2) (mkInterp loc) isDQuote id        interpSkip cs
+lex loc ('s':'"':'"':'"':cs) = lexLitStr (lexInterpCont loc) loc (addCol loc 4) isTrip   multiLine interpSkip cs
+lex loc ('s':'"':        cs) = lexLitStr (lexInterpCont loc) loc (addCol loc 2) isDQuote id        interpSkip cs
 lex loc (d:cs) | isLower_ d =
   case spanIdent cs of
     (ds, rs) -> tIdent loc [] (d:ds) (lex (addCol loc $ 1 + length ds) rs)
 lex loc cs@(d:_) | isUpper d = upperIdent loc loc [] cs
 lex loc ('0':x:cs)
-  | toLower x == 'x' = lexNumBasePrefix x 16 isHexDigit loc cs
-  | toLower x == 'o' = lexNumBasePrefix x  8 isOctDigit loc cs
-  | toLower x == 'b' = lexNumBasePrefix x  2 isBinDigit loc cs
+  | toLower x == 'x' = readNum isHexDigit 16 2 loc x cs
+  | toLower x == 'o' = readNum isOctDigit 8  2 loc x cs
+  | toLower x == 'b' = readNum isBinDigit 2  2 loc x cs
   where isBinDigit c = c == '0' || c == '1'
-lex loc cs@(d:_) | isDigit d =
-  case readNumDec cs of
-    (Left n,  len, rs) -> TInt loc n : lexSkipHash (addCol loc len) rs
-    (Right q, len, rs) -> TRat loc q : lexSkipHash (addCol loc len) rs
+lex loc cs@(d:_) | isDigit d = readNum isDigit 10 0 loc '0' cs
 lex loc ('.':cs@(d:_)) | isLower_ d =
   TSpec loc '.' : lex (addCol loc 1) cs
-lex loc ('(':dcs@(d:cs)) | d == '#'  = TSpec loc 'L' : lex (addCol loc 2) cs
-                         | otherwise = TSpec loc '(' : lex (addCol loc 1) dcs
-lex loc ('#':')':cs) = TSpec loc 'R' : lex (addCol loc 2) cs
+-- '(#' starts an unboxed tuple when its bracket is closed by '#)', as in
+-- (# a, b #), (# #), (##) or (#-1, x #): the body is then lexed on its own,
+-- so a '#)' met anywhere else is the operator '#' and ')', as in the section
+-- (x #).  Otherwise '(#' is '(' followed by an operator whose name begins
+-- with '#': (#), (#>), or a section like (#> 1) or (# x).
+lex loc ('(':dcs@(d:cs))
+  | d == '#' =
+    case hashClose (500::Int) (0::Int) $ lex (addCol loc 2) cs of
+      Just ts -> TSpec loc 'L' : ts
+      Nothing -> TSpec loc '(' : lexOper (addCol loc 1) dcs
+  | otherwise  = TSpec loc '(' : lex (addCol loc 1) dcs
+  where -- Look for a closing #) within a small (n tokens) distance.
+        -- The #) is recognized as two separate tokens and merged,
+        -- otherwise #) could be accidentally recognized outside a (#.
+        -- Nested (# #) are handled by the recursive call to lex above.
+        -- Only recognize #) with matching parens, otherwise it cannot
+        -- be the one we are looking for.
+        -- The reason for a matching distance is to avoid eagerly lexing
+        -- the entire file, instead of streaming as we want.
+        hashClose 0 _  _ = Nothing          -- Not found within 500 tokens
+        hashClose _ _ [] = Nothing          -- No more tokens
+        hashClose _ p  _ | p < 0 = Nothing  -- Mismatched paren
+        hashClose _ 0 (TIdent l1 [] "#" : TSpec l2 ')' : ts) | addCol l1 1 == l2 =   -- Found adjacent # ) tokens
+          Just $ TSpec l1 'R' : ts
+        -- Without MagicHash, `(#q, r#)` has no space before `#)`, so `r#` was lexed as one
+        -- identifier; split off the trailing `#` adjacent to `)` to close the unboxed tuple.
+        hashClose _ 0 (TIdent l1 qs s@(_:_:_) : TSpec l2 ')' : ts)
+          | last s == '#' && addCol l1 (sum [length q + 1 | q <- qs] + length s) == l2 =
+          Just $ TIdent l1 qs (init s) : TSpec (addCol l2 (-1)) 'R' : ts
+        hashClose n p (t : ts) = (t:) <$> hashClose (n-1) (par t) ts
+          where par (TSpec _ '(') = p+1
+                par (TSpec _ ')') = p-1
+                par _             = p
 -- Recognize #line 123 "file/name.hs"
 lex loc ('#':xcs) | (SLoc _ _ 1) <- loc, Just cs <- stripPrefix "line " xcs =
   case span (/= '\n') cs of
-    (line, rs) ->        -- rs will contain the '\n', so subtract 1 below
-      let ws = words line
-          file = tail $ init $ ws!!1   -- strip the initial and final '"'
-          loc' = SLoc file (readInt (ws!!0) - 1) 1
-      in  lex loc' rs
+    (line, rs) -> lex (fromMaybe loc (lineDirective loc line)) rs
                   | (SLoc _ 1 1) <- loc, take 1 xcs == "!" =
   -- It's a shebang (#!), ignore the rest of the line
   skipLine loc xcs
@@ -130,21 +164,23 @@ lex loc (c:cs@(d:_)) | isSpecSing c && not (isOperChar d) = -- handle reserved
   TSpec loc c :
     let ts = lex (addCol loc 1) cs
     in  if c == '\\' then tLam ts else ts
-lex loc (d:cs) | isOperChar d =
-  case span isOperChar cs of
-    (ds, rs) -> TIdent loc [] (d:ds) : lex (addCol loc $ 1 + length ds) rs
+lex loc dcs@(d:_) | isOperChar d = lexOper loc dcs
 lex loc (d:cs) | isSpec d =
   TSpec loc d : lex (addCol loc 1) cs
-lex loc ('"':'"':'"':cs) = lexLitStr loc (addCol loc 3) (\ _ s -> [TString loc s]) isTrip   multiLine (\ _ _ -> Nothing) cs
-lex loc ('"':cs)         = lexLitStr loc (addCol loc 1) (\ _ s -> [TString loc s]) isDQuote id        (\ _ _ -> Nothing) cs
-lex loc ('\'':cs)        = lexLitStr loc (addCol loc 1) tchar                      isSQuote id        (\ _ _ -> Nothing) cs
+lex loc ('"':'"':'"':cs) = lexLitStr (lexStringCont loc) loc (addCol loc 3) isTrip   multiLine (\ _ _ -> Nothing) cs
+lex loc ('"':cs)         = lexLitStr (lexStringCont loc) loc (addCol loc 1) isDQuote id        (\ _ _ -> Nothing) cs
+lex loc ('\'':cs)        = lexLitStr lexCharCont         loc (addCol loc 1) isSQuote id        (\ _ _ -> Nothing) cs
   where isSQuote ('\'':_) = Just 1
         isSQuote _ = Nothing
-        tchar _ [c] = [TChar loc c]
-        tchar _ _   = [TError loc "Illegal Char literal"]
+        lexCharCont _ [c] loc' cs' = TChar loc c : lexSkipHash loc' cs'
+        lexCharCont _ _   _    _   = [TError loc "Illegal Char literal"]
 
 lex loc (d:_) = [TError loc $ "Unrecognized input: " ++ show d]
 lex loc [] = [TEnd loc]
+
+lexStringCont :: SLoc -> [[Token]] -> String -> SLoc -> String -> [Token]
+lexStringCont loc _ s loc' ('#':cs) = TBStr   loc (pack s) : lex (addCol loc' 1) cs
+lexStringCont loc _ s loc'      cs  = TString loc s        : lex loc' cs
 
 isTrip, isDQuote :: String -> Maybe Int
 isTrip ('"':'"':'"':_) = Just 3
@@ -155,13 +191,6 @@ isDQuote _ = Nothing
 nested :: SLoc -> [Char] -> [Token]
 nested loc ('#':cs) = pragma loc cs
 nested loc cs = skipNest loc 1 cs
-
--- lex a number of the form '0':x:cs
-lexNumBasePrefix :: Char -> Integer -> (Char -> Bool) -> SLoc -> String -> [Token]
-lexNumBasePrefix x base isDig loc cs =
-  case readIntBase base isDig cs of
-    Just (n, len, rs) -> TInt loc n : lexSkipHash (addCol loc $ len + 2) rs
-    Nothing           -> TInt loc 0 : lexSkipHash (addCol loc 1) (x : cs)
 
 -- Used to skip # after numbers
 lexSkipHash :: SLoc -> String -> [Token]
@@ -183,41 +212,54 @@ readIntBase base isDig ds =
 
     addDigit x d = x * base + toInteger (digitToInt d)
 
-readNumDec :: String -> (Either Integer Rational, Int, String)
-readNumDec cs =
-  case readIntDec cs of
+readNum :: (Char -> Bool) -> Integer -> Int -> SLoc -> Char -> String -> [Token]
+readNum isBaseDigit base prefixLen loc x cs =
+  case readIntB cs of
     Just (n, nLen, rest) ->
       case rest of
-        '.' : rs@(d : _) | isDigit d ->
-          case readIntDec rs of
+        '.' : rs@(d : _) | isBaseDigit d ->
+          case readIntB rs of
             Just (m, mLen, rest') ->
-              let q = toRational n + toRational m * 10 ^^ negate (length $ filter isDigit $ take mLen rs)
+              let q = toRational n + toRational m * fromInteger base ^^ negate (length $ filter isBaseDigit $ take mLen rs)
               in case expo rest' of
-                Just (e, eLen, rest'') -> (Right $ q * 10 ^^ e, nLen + 1 + mLen + eLen, rest'')
-                Nothing -> (Right q, nLen + 1 + mLen, rest')
-            Nothing -> (Left n, nLen, rest) -- this can't happen
+                Just (ebase, e, eLen, rest'') -> TRat loc (q * fromInteger ebase ^^ e) : lexSkipHash (addCol loc (prefixLen + nLen + 1 + mLen + eLen)) rest''
+                Nothing -> TRat loc q : lexSkipHash (addCol loc (prefixLen + nLen + 1 + mLen)) rest'
+            Nothing -> TInt loc n : lexSkipHash (addCol loc (prefixLen + nLen)) rest -- this can't happen
         _ ->
           case expo rest of
-            Just (e, eLen, rest') -> (Right $ toRational n * 10 ^^ e, nLen + eLen, rest')
-            Nothing -> (Left n, nLen, rest)
-    Nothing -> error "impossible: first char is a digit"
+            Just (ebase, e, eLen, rest') ->  TRat loc (toRational n * fromInteger ebase ^^ e) : lexSkipHash (addCol loc (prefixLen + nLen + eLen)) rest'
+            Nothing -> TInt loc n : lexSkipHash (addCol loc (prefixLen + nLen)) rest
+    Nothing -> -- we have something like 0x with no digits.  So this is not a number
+               TInt loc 0 : lex (addCol loc 1) (x:cs)
   where
     readIntDec = readIntBase 10 isDigit
+    readIntB = readIntBase base isBaseDigit
 
     -- try to read an exponent
-    expo :: String -> Maybe (Integer, Int, String)
+    expo :: String -> Maybe (Integer, Integer, Int, String)
     expo = go 0
 
     go len ('_' : xs) = go (len + 1) xs
-    go len (e:'-':xs@(d:_)) | toLower e == 'e' && isDigit d =
+    -- e means exponent on base written in base
+    go len (e:'-':xs@(d:_)) | toLower e == 'e' && not (isBaseDigit e) && isBaseDigit d =
+      let (n, len', rest) = fromJust $ readIntB xs
+      in Just (base, -n, len + 2 + len', rest)
+    go len (e:'+':xs@(d:_)) | toLower e == 'e' && not (isBaseDigit e) && isBaseDigit d =
+      let (n, len', rest) = fromJust $ readIntB xs
+      in Just (base, n, len + 2 + len', rest)
+    go len (e:    xs@(d:_)) | toLower e == 'e' && not (isBaseDigit e) && isBaseDigit d =
+      let (n, len', rest) = fromJust $ readIntB xs
+      in Just (base, n, len + 1 + len', rest)
+    -- p means exponent on base 2 written in base 10
+    go len (e:'-':xs@(d:_)) | toLower e == 'p' && isDigit d =
       let (n, len', rest) = fromJust $ readIntDec xs
-      in Just (-n, len + 2 + len', rest)
-    go len (e:'+':xs@(d:_)) | toLower e == 'e' && isDigit d =
+      in Just (2, -n, len + 2 + len', rest)
+    go len (e:'+':xs@(d:_)) | toLower e == 'p' && isDigit d =
       let (n, len', rest) = fromJust $ readIntDec xs
-      in Just (n, len + 2 + len', rest)
-    go len (e:    xs@(d:_)) | toLower e == 'e' && isDigit d =
+      in Just (2, n, len + 2 + len', rest)
+    go len (e:    xs@(d:_)) | toLower e == 'p' && isDigit d =
       let (n, len', rest) = fromJust $ readIntDec xs
-      in Just (n, len + 1 + len', rest)
+      in Just (2, n, len + 1 + len', rest)
     go _ _ = Nothing
 
 -- Skip a {- -} style comment
@@ -244,12 +286,13 @@ tIndent :: [Token] -> [Token]
 tIndent ts@(TIndent _ : _) = ts
 tIndent ts = TIndent (tokensLoc ts) : ts
 
-lexLitStr :: SLoc -> SLoc -> ([[Token]] -> String -> [Token]) -> (String -> Maybe Int) ->
+lexLitStr :: ([[Token]] -> String -> SLoc -> String -> [Token]) ->
+             SLoc -> SLoc -> (String -> Maybe Int) ->
              (String -> String) -> (SLoc -> String -> Maybe ([Token], String, SLoc)) -> String -> [Token]
-lexLitStr oloc loc mk end post interp acs = loop loc [] [] acs
+lexLitStr cont oloc loc end post interp acs = loop loc [] [] acs
   where
         loop :: SLoc -> String -> [[Token]] -> String -> [Token]
-        loop l rs tss cs | Just k <- end cs   = mk (reverse tss) (decodeEscs $ post $ reverse rs) ++ lex (addCol l k) (drop k cs)
+        loop l rs tss cs | Just k <- end cs   = cont (reverse tss) (decodeEscs l $ post $ reverse rs) (addCol l k) (drop k cs)
                          | Just (ts, cs', l') <- interp l cs = loop l' (chMark : rs) (ts : tss) cs'
         loop l rs tss ('\\':c:cs) | isSpace c = remGap l rs tss cs
         loop l rs tss ('\\':'^':'\\':cs)      = loop (addCol l 3) ('\\':'^':'\\':rs) tss cs  -- special hack for unescaped \
@@ -270,33 +313,36 @@ lexLitStr oloc loc mk end post interp acs = loop loc [] [] acs
         remGap l rs tss ('\r':cs) = remGap           l        rs  tss cs
         remGap l rs tss (' ' :cs) = remGap (addCol l 1)       rs  tss cs
         remGap l _  _          _  = --errorMessage oloc "bad string gap"
-                                    mhsError (prettyShow l ++ ": bad string gap")
+                                    mhsErrorLoc l ": bad string gap"
 
 chMark :: Char
 chMark = '\xffff'     -- reserved, and will not occur in text
 
-decodeEscs :: String -> String
-decodeEscs [] = []
-decodeEscs ('\\':cs) = decodeEsc cs
-decodeEscs (c:cs) = c : decodeEscs cs
+decodeEscs :: SLoc -> String -> String
+decodeEscs _ [] = []
+decodeEscs loc ('\\':cs) = decodeEsc loc cs
+decodeEscs loc (c:cs) = c : decodeEscs loc cs
 
-decodeEsc :: String -> String
-decodeEsc ('n':cs) = '\n' : decodeEscs cs
-decodeEsc ('a':cs) = '\a' : decodeEscs cs
-decodeEsc ('b':cs) = '\b' : decodeEscs cs
-decodeEsc ('f':cs) = '\f' : decodeEscs cs
-decodeEsc ('r':cs) = '\r' : decodeEscs cs
-decodeEsc ('t':cs) = '\t' : decodeEscs cs
-decodeEsc ('v':cs) = '\v' : decodeEscs cs
-decodeEsc ('&':cs) = decodeEscs cs
-decodeEsc ('x':cs) = conv 16 0 cs
-decodeEsc ('o':cs) = conv 8 0 cs
-decodeEsc ('^':c:cs) | '@' <= c && c <= '_' = chr (ord c - ord '@') : decodeEscs cs
-decodeEsc cs@(c:_) | isDigit c = conv 10 0 cs
-decodeEsc (c1:c2:c3:cs) | Just c <- lookup [c1,c2,c3] ctlCodes = c : decodeEscs cs
-decodeEsc (c1:c2:cs) | Just c <- lookup [c1,c2] ctlCodes = c : decodeEscs cs
-decodeEsc (c  :cs) = c : decodeEscs cs
-decodeEsc []       = mhsError "Bad \\ escape"
+decodeEsc :: SLoc -> String -> String
+decodeEsc loc ('n':cs) = '\n' : decodeEscs loc cs
+decodeEsc loc ('a':cs) = '\a' : decodeEscs loc cs
+decodeEsc loc ('b':cs) = '\b' : decodeEscs loc cs
+decodeEsc loc ('f':cs) = '\f' : decodeEscs loc cs
+decodeEsc loc ('r':cs) = '\r' : decodeEscs loc cs
+decodeEsc loc ('t':cs) = '\t' : decodeEscs loc cs
+decodeEsc loc ('v':cs) = '\v' : decodeEscs loc cs
+decodeEsc loc ('&':cs) = decodeEscs loc cs
+decodeEsc loc ('x':cs) = conv loc 16 0 cs
+decodeEsc loc ('o':cs) = conv loc 8 0 cs
+decodeEsc loc ('^':c:cs) | '@' <= c && c <= '_' = chr (ord c - ord '@') : decodeEscs loc cs
+decodeEsc loc cs@(c:_) | isDigit c = conv loc 10 0 cs
+decodeEsc loc (c1:c2:c3:cs) | Just c <- lookup [c1,c2,c3] ctlCodes = c : decodeEscs loc cs
+decodeEsc loc (c1:c2:cs) | Just c <- lookup [c1,c2] ctlCodes = c : decodeEscs loc cs
+decodeEsc loc ('\\':cs) = '\\' : decodeEscs loc cs
+decodeEsc loc ('\'':cs) = '\'' : decodeEscs loc cs
+decodeEsc loc ('"':cs)  = '"' : decodeEscs loc cs
+decodeEsc loc (c:_)     = mhsErrorLoc loc $ "Bad \\ escape: " ++ show c
+decodeEsc _ _ = undefined
 
 -- Nobody uses these, but it's part of the Haskell Report so...
 ctlCodes :: [(String, Char)]
@@ -311,10 +357,14 @@ ctlCodes =
    ("FS",  '\FS'),  ("GS",  '\GS'),  ("RS",  '\RS'),  ("US",  '\US'),
    ("SP",  '\SP'),  ("DEL", '\DEL')]
 
-conv :: Int -> Int -> String -> String
-conv b r (c:ds) | isHexDigit c && n < b = conv b (r * b + n) ds
+-- Stop as soon as the code point is too big, so that it cannot overflow.
+conv :: SLoc -> Int -> Int -> String -> String
+conv loc b r (c:ds) | isHexDigit c && n < b =
+  let r' = r * b + n
+  in  if r' > 0x10ffff then mhsErrorLoc loc "Bad \\ escape: character code is too big"
+      else conv loc b r' ds
   where n = digitToInt c
-conv _ r ds = chr r : decodeEscs ds
+conv loc _ r ds = chr r : decodeEscs loc ds
 
 -- Multiline string literals
 multiLine :: String -> String
@@ -427,6 +477,7 @@ tBrace ts = TBrace (tokensLoc ts) : ts
 tokensLoc :: [Token] -> SLoc
 tokensLoc (TIdent  loc _ _:_) = loc
 tokensLoc (TString loc _  :_) = loc
+tokensLoc (TBStr   loc _  :_) = loc
 tokensLoc (TQual   loc _  :_) = loc
 tokensLoc (TChar   loc _  :_) = loc
 tokensLoc (TInt    loc _  :_) = loc
@@ -439,24 +490,44 @@ tokensLoc (TPragma loc _  :_) = loc
 tokensLoc (TEnd    loc    :_) = loc
 tokensLoc _                   = mkLocEOF
 
-readBase :: Integer -> String -> Integer
-readBase b = foldl (\ r c -> r * b + toInteger (digitToInt c)) 0
-
 readInt :: String -> Int
-readInt = fromInteger . readBase 10
+readInt = foldl (\ r c -> r * 10 + digitToInt c) 0
 
 -- XXX This is a pretty hacky recognition of pragmas.
 pragma :: SLoc -> [Char] -> [Token]
 pragma loc cs =
   let skip = skipNest loc 1 ('#':cs)
-  in  case words cs of
-        p : _ | map toUpper p == "SOURCE" -> TPragma loc p : skip
+      (p, rest) = break isSpace (dropWhile isSpace cs)
+  in  case map toUpper p of
+        "SOURCE" -> TPragma loc p : skip
         -- hsc2hs generates LINE pragmas
-        p : ln@(_:_) : fn : _ | map toUpper p == "LINE", all isDigit ln ->
-          let f = tail (init fn)
-              l = readInt ln - 1
-          in  seq l $ skipNest (SLoc f l 1) 1 ('#':cs)
+        "LINE" | Just loc' <- lineDirective loc rest -> skipNest loc' 1 ('#':cs)
+        -- Keep the SCC token through layout so the pragma sets the
+        -- indentation of a block such as `let {-# SCC "..." #-} x = ...`.
+        "SCC" -> TPragma (addCol loc (-2)) "SCC" : skip
         _ -> skip
+
+-- Parse the arguments of a '#line 123 "file/name.hs"' directive or a LINE pragma.
+-- The directive describes the following line, and the '\n' that ends it
+-- will increment the line number, so subtract 1 here.
+-- The file name is everything between the first and the last '"', taken
+-- verbatim: the tools that generate these directives (cpphs, hsc2hs, and
+-- runCPPString) write the name without any escaping, so it may contain spaces.
+-- Without a quoted file name the current file name is kept.
+-- Only the directive's own line is examined.
+lineDirective :: SLoc -> String -> Maybe SLoc
+lineDirective (SLoc file _ _) cs =
+  case span isDigit (dropWhile isSpace (takeWhile (/= '\n') cs)) of
+    (ln@(_:_), rs) ->
+      let l = readInt ln - 1
+          f = fromMaybe file (quoted rs)
+      in  seq l $ Just (SLoc f l 1)
+    _ -> Nothing
+  where
+    quoted rs =
+      case break (== '"') rs of
+        (_, '"':qs) | (_, '"':nm) <- break (== '"') (reverse qs) -> Just (reverse nm)
+        _ -> Nothing
 
 -- | This is the magical layout resolver, straight from the Haskell report.
 -- https://www.haskell.org/onlinereport/haskell2010/haskellch10.html#x17-17800010.3
@@ -495,6 +566,7 @@ layoutLS     (  (TSpec l '}') :  _)           _  _          = (TError l "layout 
 layoutLS     (t@(TSpec _ '{') : ts)          ms  _          = (                       t, LS $ layoutLS  ts  (0:ms))
 layoutLS     ts@(t@(TEnd _)   :  _)          []  _          = (                       t, LS $ layoutLS  ts     [] )  -- repeat the TEnd token
 layoutLS     ts@(TEnd l       :  _)     (_ : ms) _          = (TSpec l '>'             , LS $ layoutLS  ts     ms )  -- insert '>' and try again
+layoutLS     (TPragma _ "SCC" : ts)          ms  _          =                                 layoutLS  ts     ms  Next
 layoutLS     (t               : ts)          ms  _          = (                       t, LS $ layoutLS  ts     ms )
 layoutLS     []                               _  _          = error "layoutLS"
 
@@ -547,6 +619,7 @@ interpSkip aloc ('$':'{':acs) =
         skip n rs l ('}':cs)         = skip (n-1)       ('}':rs) (addCol l 1)  cs
         skip n rs l ('"':'"':'"':cs) = skipss n ('"':'"':'"':rs) (addCol l 3)  cs
         skip n rs l ('"':cs)         = skips  n ('"'        :rs) (addCol l 1)  cs
+        skip n rs l ('\'':cs)        = skipc  n ('\''       :rs) (addCol l 1)  cs
         skip n rs l ('\t':cs)        = skip   n ('\t'       :rs) (tabCol l)    cs
         skip n rs l ('\n':cs)        = skip   n ('\n'       :rs) (incrLine l)  cs
         skip n rs l ('\r':cs)        = skip   n              rs             l  cs
@@ -560,13 +633,16 @@ interpSkip aloc ('$':'{':acs) =
         skipss n rs l []               = skip   n              rs            l  []
 
         -- Skip "..." string.  Keep all the characters, and keep track of position.
---        skips _ rs l cs | trace ("skips " ++ show (rs, l, cs)) False = undefined
-        skips n rs l ('"'   :cs) = -- trace ("skips returns " ++ reverse ('"':rs)) $
-          skip  n ('"'   :rs) (addCol l 1) cs
---        skips n rs l ('\\':c:cs) = skips n (c:'\\':'\\':rs) (addCol l 2) cs
+        skips n rs l ('"'   :cs) = skip  n ('"'   :rs) (addCol l 1) cs
         skips n rs l ('\\':c:cs) = skips n (c:'\\':rs) (addCol l 2) cs
         skips n rs l (     c:cs) = skips n (c     :rs) (addCol l 1) cs
         skips n rs l []          = skip  n         rs            l  []
+
+        -- Skip '...' string.  Keep all the characters, and keep track of position.
+        skipc n rs l ('\''  :cs) = skip  n ('\''  :rs) (addCol l 1) cs
+        skipc n rs l ('\\':c:cs) = skipc n (c:'\\':rs) (addCol l 2) cs
+        skipc n rs l (     c:cs) = skipc n (c     :rs) (addCol l 1) cs
+        skipc n rs l []          = skip  n         rs            l  []
 
         -- Skip -- comment.  Keep all the characters, and keep track of position.
         skipl n rs l cs@('\n':_) = skip  n    rs            l  cs
@@ -591,6 +667,9 @@ interpSkip aloc ('$':'{':acs) =
                 ll = tokensLoc [last ls]
 
 interpSkip _ _ = Nothing
+
+lexInterpCont :: SLoc -> [[Token]] -> String -> SLoc -> String -> [Token]
+lexInterpCont loc atss s loc' cs = mkInterp loc atss s ++ lex loc' cs
 
 -- Splice in the interpolated tokens into the string
 mkInterp :: SLoc -> [[Token]] -> String -> [Token]

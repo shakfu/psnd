@@ -1,16 +1,16 @@
--- Copyright 2023 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module Data.Either(module Data.Either) where
 import qualified Prelude()              -- do not import Prelude
 import Primitives
 import Control.Applicative
-import Control.Monad
+import Control.Monad.Internal
 import Data.Bool
 import Data.Eq
 import Data.Function
 import Data.Functor
 import Data.Int.Int
-import Data.List(foldr)
+import Data.OldList(foldr)
 import Data.Ord
 import {-# SOURCE #-} Data.Typeable
 import Text.Show
@@ -53,3 +53,15 @@ partitionEithers = foldr (either left right) ([],[])
  where
   left  a ~(l, r) = (a:l, r)
   right a ~(l, r) = (l, a:r)
+
+fromLeft :: a -> Either a b -> a
+fromLeft a = either id (const a)
+
+fromRight :: b -> Either a b -> b
+fromRight b = either (const b) id
+
+lefts :: [Either a b] -> [a]
+lefts es = [ a | Left a <- es ]
+
+rights :: [Either a b] -> [b]
+rights es = [ b | Right b <- es ]

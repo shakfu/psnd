@@ -1,4 +1,4 @@
--- Copyright 2023,2024 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module AllOfLib(main) where
 -- Only used to save the compilation cache.
@@ -9,13 +9,27 @@ import Control.Concurrent.Chan
 import Control.Concurrent.MVar
 import Control.Concurrent.QSem
 import Control.Concurrent.QSemN
+import Control.Concurrent.STM
+import Control.Concurrent.STM.Internal
+import Control.Concurrent.STM.Internal.Map
+import Control.Concurrent.STM.Internal.Set
+import Control.Concurrent.STM.Internal.TVar
+import Control.Concurrent.STM.Internal.TransactionLog
+import Control.Concurrent.STM.STMMonad
+import Control.Concurrent.STM.TBQueue
+import Control.Concurrent.STM.TChan
+import Control.Concurrent.STM.TMVar
+import Control.Concurrent.STM.TQueue
+import Control.Concurrent.STM.TVar
 import Control.DeepSeq
 import Control.DeepSeq.Class
 import Control.Error
 import Control.Exception
+import Control.Exception.Base
 import Control.Exception.Internal
 import Control.Monad
 import Control.Monad.Fail
+import Control.Monad.Internal
 import Control.Monad.IO.Class
 import Control.Monad.ST
 import Control.Monad.ST.Lazy
@@ -23,8 +37,26 @@ import Control.Monad.ST.Lazy.Unsafe
 import Control.Monad.ST.Strict
 import Control.Monad.ST_Type
 import Control.Monad.ST.Unsafe
+import Control.Monad.STM
 import Data.Any
+import Data.Array
+import Data.Array.Base
 import Data.Array.Byte
+import Data.Array.IArray
+import Data.Array.IO
+import Data.Array.IO.Internals
+import Data.Array.IO.Safe
+import Data.Array.IOArray
+import Data.Array.MArray
+import Data.Array.MArray.Safe
+import Data.Array.ST
+import Data.Array.ST.Safe
+import Data.Array.STArray
+import Data.Array.Storable
+import Data.Array.Storable.Internals
+import Data.Array.Storable.Safe
+import Data.Array.Unboxed
+import Data.Array.Unsafe
 import Data.Bits
 import Data.Bool
 import Data.Bool_Type
@@ -40,6 +72,7 @@ import Data.ByteString.Char8
 import Data.ByteString.Lazy
 import Data.ByteString.Lazy.Char8
 import Data.ByteString.Lazy.Internal
+import Data.ByteString.Short
 import Data.ByteString.Short.Internal
 import Data.Char
 import Data.Char_Type
@@ -88,6 +121,7 @@ import Data.Maybe_Type
 import Data.Monoid
 import Data.Monoid.Internal
 import Data.Num
+import Data.OldList
 import Data.Ord
 import Data.Orphans
 import Data.Ordering_Type
@@ -108,8 +142,10 @@ import Data.String.Interpolate.Basic
 import Data.String.Interpolate.ShowS
 import Data.Text
 import Data.Text.Encoding
+import Data.Text.Foreign
 import Data.Text.IO
 import Data.Text.Lazy
+import Data.Text.Lazy.Builder
 import Data.Text.Lazy.IO
 import Data.Traversable
 import Data.Tuple
@@ -130,20 +166,24 @@ import Data.ZipList
 import Debug.Trace
 import Foreign
 import Foreign.C
+import Foreign.C.ConstPtr
 import Foreign.C.Error
 import Foreign.C.String
 import Foreign.C.Types
+import Foreign.Concurrent
 import Foreign.ForeignPtr
 import Foreign.ForeignPtr_Type
 import Foreign.Marshal
 import Foreign.Marshal.Alloc
 import Foreign.Marshal.Array
 import Foreign.Marshal.Error
+import Foreign.Marshal.Pool
 import Foreign.Marshal.Utils
 import Foreign.Ptr
 import Foreign.StablePtr
 import Foreign.Storable
 import GHC.Generics
+import GHC.Wasm.Prim
 import Math.NumberTheory.Logarithms
 import Numeric
 import Numeric.FormatFloat
@@ -151,26 +191,43 @@ import Numeric.Natural
 import Mhs.Arr
 import Mhs.Array
 import Mhs.Builtin
+import Mhs.Compile
+import Mhs.Engine
 import Mhs.MutArr
 import Mhs.MutUArr
 import Mhs.UArr
+import Mhs.Print
+import Mhs.Reflect
+import Mhs.Extract
+import Mhs.WordMap
+import Mhs.Text.ParserComb
+import Mhs.Text.PrettyPrint.HughesPJLite
+import Mhs.Text.PrettyPrint.HughesPJLiteClass
+import Mhs.StaticPtr
 import Prelude
 import Primitives
+import System.Cmd
 import System.Compress
+import System.Compress.ByteString
 import System.Console.GetOpt
 --import System.Console.SimpleReadline
 import System.Directory
 import System.Environment
+import System.Environment.Blank
 import System.Exit
+import System.FilePath
 import System.IO
 import System.IO.Base
 import System.IO_Handle
 import System.IO.Error
+import System.IO.FD
 import System.IO.MD5
 import System.IO.PrintOrRun
 import System.IO.Serialize
+import System.IO.Serialize.TypeDescr
 import System.IO.StringHandle
 import System.IO.TimeMilli
+import System.IO.Transducers
 import System.Info
 import System.Mem
 import System.Mem.Weak
@@ -181,6 +238,7 @@ import System.Timeout
 import Text.Printf
 import Text.Read
 import Text.Show
+-- import Text.Show.Functions  -- orphan Show (a -> b) breaks Error65 when cached
 import Unsafe.Coerce
 
 main :: IO ()

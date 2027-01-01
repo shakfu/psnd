@@ -1,4 +1,4 @@
--- Copyright 2023,2024 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module Data.Word.Word(Word) where
 import qualified Prelude()              -- do not import Prelude
@@ -15,7 +15,7 @@ import Data.Function
 --import Data.Int()  -- instances only
 import Data.Integer_Type
 import Data.Integral
-import Data.List
+import Data.OldList
 import Data.Maybe_Type
 import Data.Num
 import Data.Ord
@@ -32,11 +32,14 @@ instance Num Word where
   abs x = x
   signum x = if x == 0 then 0 else 1
   fromInteger = _integerToWord
+  _fromInt = primIntToWord
+  _fromWord w = w
 
 instance Integral Word where
   quot = primWordQuot
   rem  = primWordRem
   toInteger = _wordToInteger
+  _fromIntegral = _fromWord
 
 instance Bounded Word where
   minBound = 0::Word
@@ -140,6 +143,7 @@ instance Bits Word where
   bitSizeMaybe _ = Just _wordSize
   bitSize _ = _wordSize
   bit = bitDefault
+  rotate = rotateDefault
   testBit = testBitDefault
   popCount = primWordPopcount
   zeroBits = 0

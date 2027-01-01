@@ -60,15 +60,17 @@ struct dirent* vfs_readdir(DIR* dirp);
 /* Close directory */
 int vfs_closedir(DIR* dirp);
 
+/* Path of the running binary. Returns 0, or -1 if the platform has no lookup. */
+int mhs_exe_path(char *buf, size_t size);
+
 /* Whether .mhscache holds nothing worth reusing: it is missing, empty, or
  * older than this binary, which can carry different embedded packages. The
  * empty and stale cases are deleted here.
  *
- * Callers use this to pick both the cache flag and the preload flags. A cold
- * run takes -C and -pbase -pmusic, so the packages land in the cache. A warm
- * run takes -CR and no -p: the packages are already cached, mhs appends
- * another copy of each on every -p run without checking, and writing the
- * cache back costs ~1.8s of LZMA for a file that would not change.
+ * For the standalone mhs-midi programs; psnd uses mhs_cache.h. A cold run takes
+ * -C and -pbase -pmusic, so the packages land in the cache. A warm run takes
+ * -CR and no -p: mhs appends another copy of each on every -p run, and writing
+ * an unchanged cache back costs ~1.8s of LZMA.
  */
 int mhs_cache_is_cold(void);
 

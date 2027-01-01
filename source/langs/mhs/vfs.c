@@ -1157,8 +1157,7 @@ int vfs_closedir(DIR* dirp) {
 
 #define MHS_CACHE_FILE ".mhscache"
 
-/* Path of the running binary, which is where the packages are embedded. */
-static int mhs_exe_path(char *buf, size_t size) {
+int mhs_exe_path(char *buf, size_t size) {
 #if defined(__APPLE__)
     uint32_t n = (uint32_t)size;
     return _NSGetExecutablePath(buf, &n) == 0 ? 0 : -1;

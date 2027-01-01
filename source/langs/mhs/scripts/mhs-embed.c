@@ -10,7 +10,7 @@
  *
  * Options:
  *   --no-compress       Disable compression (plain C strings)
- *   --runtime <dir>     Embed runtime C/H files from <dir>
+ *   --runtime <dir>     Embed runtime C/H/S files from <dir>
  *   --lib <file>        Embed a library file (.a) in lib/
  *   --header <file>     Embed a header file in src/runtime/
  *   --dict-size <bytes> Dictionary size (default: 112KB)
@@ -103,6 +103,7 @@ static int is_text_file(const char* path) {
            matches_pattern(path, "*.hs-boot") ||
            matches_pattern(path, "*.c") ||
            matches_pattern(path, "*.h") ||
+           matches_pattern(path, "*.S") ||
            matches_pattern(path, "*.txt");
 }
 
@@ -282,6 +283,7 @@ static int collect_runtime_files(const char* runtime_dir) {
 
     collect_files_recursive_typed(dir_copy, base, "*.c", 1, FILE_TYPE_RUNTIME);
     collect_files_recursive_typed(dir_copy, base, "*.h", 1, FILE_TYPE_RUNTIME);
+    collect_files_recursive_typed(dir_copy, base, "*.S", 1, FILE_TYPE_RUNTIME);
 
     return 0;
 }
@@ -1066,7 +1068,7 @@ static void print_usage(const char* prog) {
     printf("Embed files into C headers for MicroHs standalone binaries.\n\n");
     printf("Options:\n");
     printf("  --no-compress       Disable zstd compression (plain C strings)\n");
-    printf("  --runtime <dir>     Embed runtime C/H files from <dir>\n");
+    printf("  --runtime <dir>     Embed runtime C/H/S files from <dir>\n");
     printf("  --lib <file>        Embed a library file (.a) in lib/ (repeatable)\n");
     printf("  --header <file>     Embed a header file in src/runtime/ (repeatable)\n");
     printf("  --conf <file>       Embed mhs.conf at the virtual root\n");

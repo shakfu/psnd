@@ -90,8 +90,8 @@ int loki_mhs_init(editor_ctx_t *ctx) {
         return -1;
     }
 
-    /* Open virtual MIDI port */
-    if (midi_open_virtual("psnd-mhs") != 0) {
+    /* The port belongs to the shared context, so keep one that is open */
+    if (!midi_is_open() && midi_open_virtual("psnd-mhs") != 0) {
         /* Try to open first available port instead */
         int port_count = midi_list_ports();
         if (port_count > 0) {

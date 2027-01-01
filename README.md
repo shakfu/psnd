@@ -136,11 +136,11 @@ Utility targets:
 
 | Target | Binary Size | Description |
 |--------|-------------|-------------|
-| `make` (default) | ~5.7MB | Full MHS with fast startup (~2s) and compilation support |
-| `make mhs-small` | ~4.5MB | MHS without compilation to executable |
-| `make mhs-src` | ~4.1MB | MHS with source embedding (~17s startup) |
-| `make mhs-src-small` | ~2.9MB | Smallest binary with MHS |
-| `make no-mhs` | ~2.1MB | MHS disabled entirely |
+| `make` (default) | ~9.8MB | Full MHS with precompiled libraries and compilation support |
+| `make mhs-small` | ~8.5MB | MHS without compilation to executable |
+| `make mhs-src` | ~9.1MB | MHS with source embedding (first run ~9s, then ~0.5s) |
+| `make mhs-src-small` | ~7.8MB | Smallest binary with MHS (first run ~9s, then ~0.5s) |
+| `make no-mhs` | ~6.3MB | MHS disabled entirely |
 
 **Synth backends** (mutually exclusive at compile time):
 
@@ -830,11 +830,15 @@ The MHS REPL provides full feature parity with other psnd languages:
 
 - **History persistence** (`~/.psnd/mhs_history`)
 
-- **All shared commands** (`:help`, `:stop`, `:panic`, `:list`, `:sf`, `:link`, etc.)
+- **All shared commands** (`:help`, `:stop`, `:panic`, `:list`, `:sf`, `:link`, etc.). The `:` is required, except for `q`, `quit`, `exit`, `h`, `help`, `p` and `panic`
+
+- **Ctrl-C** stops the running line
 
 - **Ableton Link integration** for tempo sync
 
-**Architecture:** MicroHs runs in a forked child process with a pseudo-terminal (PTY). The parent process handles psnd's syntax-highlighted input and forwards Haskell code to MicroHs via the PTY. MIDI is initialized in the child process after fork.
+**Compile cache:** psnd caches compiled modules in `~/Library/Caches/psnd/mhs` (macOS) or `~/.cache/psnd/mhs`, or under `$XDG_CACHE_HOME`. It is safe to delete.
+
+**Architecture:** MicroHs runs in a forked child process with a pseudo-terminal (PTY). The parent process handles psnd's syntax-highlighted input and forwards Haskell code to MicroHs via the PTY. The child runs `psnd` again and owns the MIDI port and the synth, so the parent sends it shared commands over a socket.
 
 ### Available Modules
 
@@ -872,13 +876,15 @@ main = do
 
 MHS can be built with different configurations to trade off binary size vs features:
 
-| Target | Size | Startup | Features |
-|--------|------|---------|----------|
-| `make` | 5.7MB | ~2s | Full: packages + compilation |
-| `make mhs-small` | 4.5MB | ~2s | Packages, no compilation |
-| `make mhs-src` | 4.1MB | ~17s | Source embedding + compilation |
-| `make mhs-src-small` | 2.9MB | ~17s | Source only, no compilation |
-| `make no-mhs` | 2.1MB | N/A | MHS disabled |
+| Target | Size | First run | Later runs | Features |
+|--------|------|-----------|------------|----------|
+| `make` | 9.8MB | ~1s | ~0.5s | Full: packages + compilation |
+| `make mhs-small` | 8.5MB | ~1s | ~0.5s | Packages, no compilation |
+| `make mhs-src` | 9.1MB | ~9s | ~0.5s | Source embedding + compilation |
+| `make mhs-src-small` | 7.8MB | ~9s | ~0.5s | Source only, no compilation |
+| `make no-mhs` | 6.3MB | N/A | N/A | MHS disabled |
+
+The source targets compile the libraries on the first run, and again after a psnd rebuild, a change of compiler flags, or a deleted cache.
 
 See `source/langs/mhs/README.md` for detailed documentation on VFS embedding, compilation, and standalone builds.
 

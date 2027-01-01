@@ -12,7 +12,6 @@ import Data.Function
 import Data.Int.Int
 import Data.Integer_Type
 import Data.Integral
-import Data.List
 import Data.Maybe_Type
 import Data.Num
 import Data.Ord
@@ -30,14 +29,13 @@ unI8 (I8 x) = x
 
 -- Do sign extension by shifting, check for overflow/underflow
 i8 :: Int -> Int8
-i8 w = if n == 0 then I8 w else
-        if w' == w then I8 w' else _overflowError
+i8 w = if _wantOverflow && w' /= w then _overflowError else I8 w'
   where n = _wordSize `primIntSub` 8
         w' = (w `primIntShl` n) `primIntShr` n
 
 -- Do sign extension by shifting, no checks
 ui8 :: Int -> Int8
-ui8 w = if n == 0 then I8 w else I8 w'
+ui8 w = I8 w'
   where n = _wordSize `primIntSub` 8
         w' = (w `primIntShl` n) `primIntShr` n
 
@@ -57,14 +55,17 @@ instance Num Int8 where
   (+)  = bin8 primIntAdd
   (-)  = bin8 primIntSub
   (*)  = bin8 primIntMul
-  abs x = x
+  abs = i8 . abs . unI8
   signum x = if x < 0 then -1 else if x > 0 then 1 else 0
   fromInteger i = i8 (_integerToInt i)
+  _fromInt = i8
+  _fromWord = i8 . primWordToInt
 
 instance Integral Int8 where
   quot = bin8 primIntQuot
   rem  = bin8 primIntRem
   toInteger = _intToInteger . unI8
+  _fromIntegral = _fromInt . unI8
 
 instance Bounded Int8 where
   minBound = -maxBound - 1
@@ -111,6 +112,7 @@ instance Bits Int8 where
   bitSizeMaybe _ = Just 8
   bitSize _ = 8
   bit = bitDefault
+  rotate = rotateDefault
   testBit = testBitDefault
   popCount (I8 x) = primWordPopcount (primIntToWord x `primWordAnd` (0xff::Word))
   zeroBits = 0

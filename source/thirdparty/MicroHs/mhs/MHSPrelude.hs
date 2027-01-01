@@ -4,6 +4,7 @@ module MHSPrelude(
   module Control.Error,
   module Control.Monad,
   module Control.Monad.Fail,
+  module Control.Exception,
   module Data.Bool,
   module Data.Bounded,
   module Data.Char,
@@ -31,23 +32,29 @@ module MHSPrelude(
   module Data.String,
   module Data.Tuple,
   module Data.Typeable,
+  module Data.Version,
   module System.IO.Base,
+  module Text.Read,
   module Text.Show,
+  default Foldable,
   first, second,
-  mhsError,
   _usingMhs, _wordSize,
   _isWindows,
   appendDot,
-  wantGMP, wantImath,
+  wantGMP, wantImath, hasASM,
   compiledWithMhs,
+  mhsFetchURL,
   Int64,
+  Word,
   HasCallStack,
+  MhsError(..), SLoc(..),
   ) where
 import qualified Prelude()
 --import Primitives(primRnfNoErr, primRnfErr)
 import Control.Applicative(Applicative(..))
 import Control.DeepSeq.Class
 import Control.Error(error, undefined, errorWithoutStackTrace)
+import Control.Exception
 import Control.Monad(Monad(..), mapM, mapM_, sequence, sequence_, (=<<))
 import Control.Monad.Fail(MonadFail(..))
 import Data.Bool(Bool(..), (&&), (||), not, otherwise)
@@ -59,6 +66,7 @@ import Data.Either(Either(..), either)
 import Data.Enum(Enum(..))
 import Data.Eq(Eq(..))
 import Data.Float(Float)
+import Data.Foldable(Foldable)
 import Data.Fractional(Fractional(..), (^^), realToFrac)
 import Data.Function(id, const, (.), flip, ($), seq, ($!), until, asTypeOf)
 import Data.Functor(Functor(..), (<$>))
@@ -83,20 +91,23 @@ import Data.Records  -- needed for data types with fields
 import Data.Semigroup
 import Data.String(IsString(..), lines, unlines, words, unwords)
 import Data.Tuple(fst, snd, curry, uncurry)
+import Data.Version
+import Data.Word(Word)
 import System.IO.Base(IO, putChar, putStr, putStrLn, print, getLine, getContents, interact,
-                      FilePath, readFile, writeFile, appendFile,
-                      cprint, cuprint)
+                      FilePath, readFile, writeFile, appendFile)
+import Text.Read(readMaybe)
 import Text.Show(Show(..), ShowS, shows, showChar, showString, showParen)
 import {-# SOURCE #-} Data.Typeable
 import Primitives(_wordSize, _isWindows)
 import Data.Text(Text)
-
-mhsError :: String -> a
-mhsError = errorWithoutStackTrace
+import Control.Exception(Exception, throw)
+import Foreign.C.String(CString, withCString)
 
 -- So we can detect mhs vs ghc
 _usingMhs :: Bool
 _usingMhs = True
+
+default Foldable ([])
 
 -------
 
@@ -105,9 +116,10 @@ appendDot x y =
   _primitive "bs++." x y
   --x `append` pack "." `append` y
 
--- Exported by the runtime system to indicate if GMP is desired.
-foreign import capi "want_gmp" want_gmp :: Int
-foreign import capi "want_imath" want_imath :: Int
+-- Exported by the runtime system to indicate if GMP/imath/assembly is enabled.
+foreign import capi unsafe "want_gmp" want_gmp :: Int
+foreign import capi unsafe "want_imath" want_imath :: Int
+foreign import capi unsafe "has_asm" has_asm :: Int
 
 wantGMP :: Bool
 wantGMP = want_gmp /= 0
@@ -115,8 +127,22 @@ wantGMP = want_gmp /= 0
 wantImath :: Bool
 wantImath = want_imath /= 0
 
+hasASM :: Bool
+hasASM = has_asm /= 0
+
 compiledWithMhs :: Bool
 compiledWithMhs = True
+
+-- Fetch a URL to a local file via the runtime (used on emscripten_web).
+-- Returns 0 on success, -1 if unsupported (caller should use curl),
+-- >0 for an HTTP error status, or -2 for a network/other error.
+foreign import ccall unsafe "mhs_fetch_url" c_fetch_url :: CString -> CString -> IO Int
+
+mhsFetchURL :: String -> FilePath -> IO Int
+mhsFetchURL url dst =
+  withCString url $ \ curl ->
+    withCString dst $ \ cdst ->
+      c_fetch_url curl cdst
 
 instance NFData (a -> b) where
   rnf f = seq f ()
@@ -129,3 +155,16 @@ second f (a, b) = (a, f b)
 
 class HasCallStack
 instance HasCallStack
+
+---
+-- This belongs in MicroHs.Error, but Hugs cannot derive Tyoeable
+-- and GHC doesn't allow explicit Typeable instances.
+data MhsError
+  = MhsSyntaxError SLoc String String
+  | MhsTypeError   SLoc String String String  -- header, expected, actual
+  | MhsUndefError  SLoc String String         -- name space, ident
+  | MhsAmbigError  SLoc String String String  -- name space, ident, alts
+  | MhsOtherError  SLoc String
+  | MhsError            String                -- no location
+data SLoc = SLoc FilePath Int Int
+  deriving (Show, Eq)

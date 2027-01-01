@@ -56,11 +56,24 @@ static int g_initialized = 0;
  * going directly to libremidi. This enables TSF/Csound/Link integration. */
 #ifdef PSND_SHARED_CONTEXT
 #include "context.h"
+#include "midi/midi.h"
 static struct SharedContext *g_shared_override = NULL;
 
 void midi_ffi_set_shared(struct SharedContext *ctx) {
     g_shared_override = ctx;
 }
+
+/* The REPL's command thread can close a port or change the backend while a
+   program plays, so both take this lock. */
+#ifdef _WIN32
+void midi_ffi_lock(void) {}
+void midi_ffi_unlock(void) {}
+#else
+#include <pthread.h>
+static pthread_mutex_t g_shared_lock = PTHREAD_MUTEX_INITIALIZER;
+void midi_ffi_lock(void) { pthread_mutex_lock(&g_shared_lock); }
+void midi_ffi_unlock(void) { pthread_mutex_unlock(&g_shared_lock); }
+#endif
 #else
 /* Stub for standalone builds */
 void midi_ffi_set_shared(void *ctx) {
@@ -205,6 +218,14 @@ char* midi_port_name(int index) {
 }
 
 int midi_open(int port_index) {
+#ifdef PSND_SHARED_CONTEXT
+    if (g_shared_override) {
+        midi_ffi_lock();
+        int opened = shared_midi_open_port(g_shared_override, port_index);
+        midi_ffi_unlock();
+        return opened;
+    }
+#endif
     if (!g_initialized) {
         if (mhs_midi_init() != 0) return -1;
     }
@@ -238,6 +259,14 @@ int midi_open(int port_index) {
 }
 
 int midi_open_virtual(const char* name) {
+#ifdef PSND_SHARED_CONTEXT
+    if (g_shared_override) {
+        midi_ffi_lock();
+        int opened = shared_midi_open_virtual(g_shared_override, name ? name : "MhsMidi");
+        midi_ffi_unlock();
+        return opened;
+    }
+#endif
     if (!g_initialized) {
         if (mhs_midi_init() != 0) return -1;
     }
@@ -268,6 +297,14 @@ int midi_open_virtual(const char* name) {
 }
 
 void midi_close(void) {
+#ifdef PSND_SHARED_CONTEXT
+    if (g_shared_override) {
+        midi_ffi_lock();
+        shared_midi_close(g_shared_override);
+        midi_ffi_unlock();
+        return;
+    }
+#endif
     if (g_midi_out) {
         midi_panic();
         libremidi_midi_out_free(g_midi_out);
@@ -276,14 +313,35 @@ void midi_close(void) {
 }
 
 int midi_is_open(void) {
+#ifdef PSND_SHARED_CONTEXT
+    /* A synth plays the notes just as a port would */
+    if (g_shared_override) {
+        return g_shared_override->midi_out != NULL ||
+               g_shared_override->builtin_synth_enabled ||
+               g_shared_override->csound_enabled;
+    }
+#endif
     return g_midi_out != NULL;
 }
 
-int midi_send(uint8_t status, uint8_t data1, uint8_t data2) {
+/* Send bytes to the open port, bypassing the synth backends */
+static int send_raw(const unsigned char* msg, size_t len) {
+#ifdef PSND_SHARED_CONTEXT
+    if (g_shared_override) {
+        midi_ffi_lock();
+        int sent = g_shared_override->midi_out
+            ? libremidi_midi_out_send_message(g_shared_override->midi_out, msg, len) : -1;
+        midi_ffi_unlock();
+        return sent;
+    }
+#endif
     if (!g_midi_out) return -1;
+    return libremidi_midi_out_send_message(g_midi_out, msg, len);
+}
 
+int midi_send(uint8_t status, uint8_t data1, uint8_t data2) {
     unsigned char msg[3] = { status, data1 & 0x7F, data2 & 0x7F };
-    return libremidi_midi_out_send_message(g_midi_out, msg, 3);
+    return send_raw(msg, 3);
 }
 
 int midi_note_on(int channel, int pitch, int velocity) {
@@ -292,7 +350,9 @@ int midi_note_on(int channel, int pitch, int velocity) {
 #ifdef PSND_SHARED_CONTEXT
     /* Route through SharedContext if available (editor mode) */
     if (g_shared_override) {
+        midi_ffi_lock();
         shared_send_note_on(g_shared_override, channel, pitch, velocity);
+        midi_ffi_unlock();
         capture_add_event(0, channel - 1, pitch, velocity);
         return 0;
     }
@@ -311,7 +371,9 @@ int midi_note_off(int channel, int pitch) {
 #ifdef PSND_SHARED_CONTEXT
     /* Route through SharedContext if available (editor mode) */
     if (g_shared_override) {
+        midi_ffi_lock();
         shared_send_note_off(g_shared_override, channel, pitch);
+        midi_ffi_unlock();
         capture_add_event(1, channel - 1, pitch, 0);
         return 0;
     }
@@ -330,7 +392,9 @@ int midi_cc(int channel, int controller, int value) {
 #ifdef PSND_SHARED_CONTEXT
     /* Route through SharedContext if available (editor mode) */
     if (g_shared_override) {
+        midi_ffi_lock();
         shared_send_cc(g_shared_override, channel, controller, value);
+        midi_ffi_unlock();
         capture_add_event(2, channel - 1, controller, value);
         return 0;
     }
@@ -349,7 +413,9 @@ int midi_program(int channel, int program) {
 #ifdef PSND_SHARED_CONTEXT
     /* Route through SharedContext if available (editor mode) */
     if (g_shared_override) {
+        midi_ffi_lock();
         shared_send_program(g_shared_override, channel, program);
+        midi_ffi_unlock();
         return 0;
     }
 #endif
@@ -363,7 +429,6 @@ int midi_program(int channel, int program) {
 }
 
 int midi_pitch_bend(int channel, int value) {
-    if (!g_midi_out) return -1;
     if (channel < 1 || channel > 16) return -1;
 
     /* Convert from -8192..8191 to 0..16383 */
@@ -375,20 +440,37 @@ int midi_pitch_bend(int channel, int value) {
     msg[0] = 0xE0 | ((channel - 1) & 0x0F);
     msg[1] = (uint8_t)(bent & 0x7F);        /* LSB */
     msg[2] = (uint8_t)((bent >> 7) & 0x7F); /* MSB */
-    return libremidi_midi_out_send_message(g_midi_out, msg, 3);
+    return send_raw(msg, 3);
 }
 
-void midi_sleep(int ms) {
-    if (ms > 0) {
-        usleep((useconds_t)(ms * 1000));
+static volatile int g_interrupted = 0;
+
+void midi_set_interrupt(int on) {
+    g_interrupted = on;
+}
+
+/* Sleeps in steps, to notice an interrupt soon. The deadline keeps the total
+   exact. */
+int midi_sleep(int ms) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t end = (int64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000 + (int64_t)ms * 1000;
+    while (!g_interrupted) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t left = end - ((int64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000);
+        if (left <= 0) return 0;
+        usleep((useconds_t)(left < 20000 ? left : 20000));
     }
+    return 1;
 }
 
 void midi_panic(void) {
 #ifdef PSND_SHARED_CONTEXT
     /* Route through SharedContext if available (editor mode) */
     if (g_shared_override) {
+        midi_ffi_lock();
         shared_send_panic(g_shared_override);
+        midi_ffi_unlock();
         return;
     }
 #endif

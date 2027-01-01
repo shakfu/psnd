@@ -4,7 +4,7 @@ module System.IO.Open(
   openBinaryFileM,
   ) where
 import qualified Prelude()              -- do not import Prelude
-import Primitives(ForeignPtr, IO)
+import Primitives(ForeignPtr, IO, Int)
 import Control.Monad
 import Data.Char
 import Data.Function
@@ -15,6 +15,7 @@ import Foreign.C.String
 import Foreign.Ptr
 import Mhs.Builtin
 import System.IO.Internal
+import System.IO_Handle(BufferMode(..))
 
 -- Functions returning Handles
 -- These can be based on FILE or file descriptors.
@@ -29,27 +30,29 @@ primStderr        = _primitive "IO.stderr"
 data FILE
 
 -- FILE stuff
-foreign import ccall "fopen"        c_fopen        :: CString -> CString -> IO (Ptr FILE)
-foreign import ccall "add_FILE"     c_add_FILE     :: Ptr FILE           -> IO (Ptr BFILE)
-foreign import ccall "add_utf8"     c_add_utf8     :: Ptr BFILE          -> IO (Ptr BFILE)
+foreign import ccall unsafe "fopen"        c_fopen        :: CString -> CString -> IO (Ptr FILE)
+foreign import ccall unsafe "add_FILE"     c_add_FILE     :: Ptr FILE           -> IO (Ptr BFILE)
+foreign import ccall unsafe "add_utf8"     c_add_utf8     :: Ptr BFILE          -> IO (Ptr BFILE)
 
 stdin  :: Handle
-stdin  = unsafeHandle primStdin  HRead  "stdin"
+stdin  = stdHandle (0::Int) primStdin  (HRead, LineBuffering)  "stdin"
 stdout :: Handle
-stdout = unsafeHandle primStdout HWrite "stdout"
+stdout = stdHandle (1::Int) primStdout (HWrite, LineBuffering) "stdout"
 stderr :: Handle
-stderr = unsafeHandle primStderr HWrite "stderr"
+stderr = stdHandle (2::Int) primStderr (HWrite, NoBuffering)   "stderr"
 
 openFILEM :: FilePath -> IOMode -> Bool -> IO (Maybe (Ptr FILE))
 openFILEM p m bin = do
   let
-    ms = case m of
-          ReadMode -> "r"
-          WriteMode -> "w"
-          AppendMode -> "a"
-          ReadWriteMode -> "w+"
-         ++ if bin then "b" else ""
-  h <- withCAString p $ \cp -> withCAString ms $ \ cm -> c_fopen cp cm
+    suffix = if bin then "b" else ""
+    tryOpen mode = withCAString p $ \cp -> withCAString (mode ++ suffix) $ \cm -> c_fopen cp cm
+  h <- case m of
+        ReadMode      -> tryOpen "r"
+        WriteMode     -> tryOpen "w"
+        AppendMode    -> tryOpen "a"
+        ReadWriteMode -> do
+          h1 <- tryOpen "r+"
+          if h1 == nullPtr then tryOpen "w+" else return h1
   if h == nullPtr then
     return Nothing
    else
@@ -60,11 +63,11 @@ openFileM fn m = do
   mf <- openFILEM fn m False
   case mf of
     Nothing -> return Nothing
-    Just p -> do { q <- c_add_utf8 =<< c_add_FILE p; Just <$> mkHandle fn q (ioModeToHMode m) }
+    Just p -> do { q <- c_add_utf8 =<< c_add_FILE p; Just <$> mkHandle fn q (ioModeToHMode m, LineBuffering) }
 
 openBinaryFileM :: String -> IOMode -> IO (Maybe Handle)
 openBinaryFileM fn m = do
   mf <- openFILEM fn m True
   case mf of
     Nothing -> return Nothing
-    Just p -> do { q <- c_add_FILE p; Just <$> mkHandle fn q (ioModeToHMode m) }
+    Just p -> do { q <- c_add_FILE p; Just <$> mkHandle fn q (ioModeToHMode m, LineBuffering) }

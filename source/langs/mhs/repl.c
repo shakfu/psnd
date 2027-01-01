@@ -41,6 +41,10 @@
 #include <sys/select.h>
 #include <termios.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <sys/socket.h>
 #if defined(__APPLE__) || defined(__FreeBSD__)
 #include <util.h>
 #else
@@ -49,6 +53,7 @@
 #endif
 
 #include "vfs.h"
+#include "mhs_cache.h"
 #include "midi_ffi.h"
 
 /* psnd core headers */
@@ -61,26 +66,43 @@
 #include "loki/repl_helpers.h"
 #include "shared/repl_commands.h"
 
-/* Delay before REPL starts */
-#define MHS_REPL_DELAY 30000
+/* How long MicroHs may take to print its first prompt */
+#define MHS_START_TIMEOUT_MS 20000
+
+/* Set in the REPL's child process, which runs MicroHs on the PTY */
+#define MHS_REPL_CHILD_ENV "PSND_MHS_REPL_CHILD"
 
 /* How long one input line may take before psnd prompts again anyway */
 #define MHS_OUTPUT_TIMEOUT_MS 5000
 
 /* SharedContext integration for TSF/Csound/Link support */
-#ifdef PSND_SHARED_CONTEXT
 #include "shared/context.h"
-#include "shared/audio/tsf_backend.h"
+#include "shared/audio/audio.h"
+
+#ifdef BUILD_FLUID_BACKEND
+#define builtin_synth_init()            shared_fluid_init()
+#define builtin_synth_load_soundfont(p) shared_fluid_load_soundfont(p)
+#define builtin_synth_enable()          shared_fluid_enable()
+#else
+#define builtin_synth_init()            shared_tsf_init()
+#define builtin_synth_load_soundfont(p) shared_tsf_load_soundfont(p)
+#define builtin_synth_enable()          shared_tsf_enable()
+#endif
 
 /* Global SharedContext for REPL mode */
 static struct SharedContext *g_mhs_repl_shared = NULL;
 
 /* External setter from midi_ffi.c */
 extern void midi_ffi_set_shared(struct SharedContext *ctx);
-#endif
+
+/* Guard g_mhs_repl_shared against the REPL's command thread */
+extern void midi_ffi_lock(void);
+extern void midi_ffi_unlock(void);
 
 /* Forward declaration of MicroHs main */
 extern int mhs_main(int argc, char **argv);
+
+int mhs_repl_main(int argc, char **argv);
 
 /* ============================================================================
  * CLI Argument Parsing
@@ -186,6 +208,8 @@ static void print_mhs_repl_help(void) {
     shared_print_command_help();
 
     printf("MHS-specific:\n");
+    printf("  Commands need the ':', except q, quit, exit, h, help, p and panic\n");
+    printf("  Ctrl-C stops the running line, as :stop does\n");
     printf("  Lines are passed to MicroHs REPL for evaluation\n");
     printf("  MicroHs commands: :quit, :type, :kind, :browse, etc.\n");
     printf("\n");
@@ -226,7 +250,6 @@ static void list_midi_ports(void) {
  * MIDI/Audio Setup
  * ============================================================================ */
 
-#ifdef PSND_SHARED_CONTEXT
 /**
  * @brief Initialize SharedContext and MIDI for REPL mode.
  */
@@ -260,7 +283,8 @@ static int setup_midi_for_repl(MhsReplArgs *args) {
     /* Setup audio/MIDI output based on args */
     if (args->soundfont_path) {
         /* Use built-in synth */
-        if (shared_audio_tsf_load(args->soundfont_path) != 0) {
+        if (builtin_synth_init() != 0 ||
+            builtin_synth_load_soundfont(args->soundfont_path) != 0) {
             fprintf(stderr, "Error: Failed to load soundfont: %s\n", args->soundfont_path);
             mhs_midi_cleanup();
             shared_context_cleanup(g_mhs_repl_shared);
@@ -268,7 +292,7 @@ static int setup_midi_for_repl(MhsReplArgs *args) {
             g_mhs_repl_shared = NULL;
             return -1;
         }
-        if (shared_audio_tsf_enable(g_mhs_repl_shared) != 0) {
+        if (builtin_synth_enable() != 0) {
             fprintf(stderr, "Error: Failed to enable built-in synth\n");
             mhs_midi_cleanup();
             shared_context_cleanup(g_mhs_repl_shared);
@@ -276,6 +300,7 @@ static int setup_midi_for_repl(MhsReplArgs *args) {
             g_mhs_repl_shared = NULL;
             return -1;
         }
+        g_mhs_repl_shared->builtin_synth_enabled = 1;
         if (args->verbose) {
             printf("Using built-in synth: %s\n", args->soundfont_path);
         }
@@ -323,48 +348,17 @@ static void cleanup_midi_for_repl(void) {
     /* Send panic to stop all notes */
     midi_panic();
 
-    /* Clear SharedContext routing */
+    midi_ffi_lock();
     midi_ffi_set_shared(NULL);
-
-    /* Cleanup MIDI */
-    mhs_midi_cleanup();
-
-    /* Free SharedContext */
     if (g_mhs_repl_shared) {
         shared_context_cleanup(g_mhs_repl_shared);
         free(g_mhs_repl_shared);
         g_mhs_repl_shared = NULL;
     }
-}
-#else
-/* Stub implementations when SharedContext is not available */
-static int setup_midi_for_repl(MhsReplArgs *args) {
-    if (mhs_midi_init() != 0) {
-        fprintf(stderr, "Error: Failed to initialize MIDI\n");
-        return -1;
-    }
+    midi_ffi_unlock();
 
-    int midi_opened = 0;
-    if (args->virtual_name) {
-        midi_opened = (midi_open_virtual(args->virtual_name) == 0);
-    } else if (args->port_index >= 0) {
-        midi_opened = (midi_open(args->port_index) == 0);
-    } else {
-        midi_opened = (midi_open_virtual(PSND_MIDI_PORT_NAME) == 0);
-    }
-
-    if (!midi_opened && args->verbose) {
-        fprintf(stderr, "Warning: No MIDI output available\n");
-    }
-
-    return 0;
-}
-
-static void cleanup_midi_for_repl(void) {
-    midi_panic();
     mhs_midi_cleanup();
 }
-#endif
 
 /* Cross-platform setenv */
 static int set_env(const char *name, const char *value) {
@@ -409,6 +403,20 @@ static const char *mhs_completion_words[] = {
     NULL
 };
 
+/* Commands for the child, which owns the MIDI port and the synth. It answers
+   each with one byte, a REPL_CMD_* value. */
+static int g_mhs_cmd_fd = -1;
+
+/* Two requests that are not shared commands: midi_set_interrupt(1) and (0) */
+#define MHS_CMD_INTERRUPT "\x03"
+#define MHS_CMD_RESUME    "\x04"
+
+/* The child has a line it has not prompted after yet */
+static int g_mhs_busy = 0;
+
+/* Ctrl-C while a line runs */
+static volatile sig_atomic_t g_mhs_sigint = 0;
+
 /* PTY master file descriptor for communicating with MHS */
 static int g_mhs_pty_master = -1;
 
@@ -418,53 +426,6 @@ static pid_t g_mhs_child_pid = -1;
 /* Original terminal settings (to restore on exit) */
 static struct termios g_orig_termios;
 static int g_termios_saved = 0;
-
-/**
- * @brief Stop callback for MHS REPL - sends panic.
- */
-static void mhs_stop_playback(void) {
-    midi_panic();
-}
-
-/**
- * @brief Process MHS REPL command.
- *
- * @return 0=continue (command handled), 1=quit, 2=pass to MicroHs
- */
-static int mhs_process_command(const char *input) {
-    const char *cmd = input;
-    if (cmd[0] == ':') cmd++;
-
-#ifdef PSND_SHARED_CONTEXT
-    int result = shared_process_command(g_mhs_repl_shared, input, mhs_stop_playback);
-#else
-    int result = REPL_CMD_NOT_CMD;
-    /* Basic command handling without SharedContext */
-    if (strcmp(cmd, "quit") == 0 || strcmp(cmd, "q") == 0 ||
-        strcmp(cmd, "exit") == 0) {
-        return 1; /* quit */
-    }
-    if (strcmp(cmd, "panic") == 0 || strcmp(cmd, "p") == 0) {
-        midi_panic();
-        return 0;
-    }
-#endif
-
-    if (result == REPL_CMD_QUIT) {
-        return 1; /* quit */
-    }
-    if (result == REPL_CMD_HANDLED) {
-        return 0; /* command handled */
-    }
-
-    /* Handle MHS-specific help command */
-    if (strcmp(cmd, "help") == 0 || strcmp(cmd, "h") == 0 || strcmp(cmd, "?") == 0) {
-        print_mhs_repl_help();
-        return 0;
-    }
-
-    return 2; /* pass to MicroHs */
-}
 
 /**
  * @brief Tab completion callback for MHS REPL.
@@ -542,10 +503,29 @@ static void mhs_expect_echo(const char *line) {
     g_echo_pos = 0;
 }
 
+/* MicroHs's default prompts, the second one inside :{ :}. psnd shows its own.
+   Both have the same length. */
+static const char *const MHS_PROMPTS[] = {"mhs> ", "mhs| "};
+#define MHS_PROMPT_LEN 5
+
+/* Bytes at p that match a prompt: MHS_PROMPT_LEN for a whole one, fewer when
+   the data ends inside one, 0 for no match. */
+static size_t mhs_match_prompt(const char *p) {
+    size_t len = strnlen(p, MHS_PROMPT_LEN);
+    for (size_t i = 0; i < sizeof(MHS_PROMPTS) / sizeof(MHS_PROMPTS[0]); i++) {
+        if (strncmp(p, MHS_PROMPTS[i], len) == 0) return len;
+    }
+    return 0;
+}
+
 /* Read whatever the child has written. Returns 1 if its prompt came with it,
    which is how the caller knows the line is finished. */
 static int mhs_pump_output(void) {
     if (g_mhs_pty_master < 0) return 0;
+
+    /* The start of a possible prompt, kept until the rest of it is read */
+    static char held[MHS_PROMPT_LEN];
+    static size_t held_len;
 
     char buf[1024];
     ssize_t n;
@@ -555,15 +535,23 @@ static int mhs_pump_output(void) {
     int flags = fcntl(g_mhs_pty_master, F_GETFL, 0);
     fcntl(g_mhs_pty_master, F_SETFL, flags | O_NONBLOCK);
 
-    while ((n = read(g_mhs_pty_master, buf, sizeof(buf) - 1)) > 0) {
-        buf[n] = '\0';
+    while ((n = read(g_mhs_pty_master, buf + held_len,
+                     sizeof(buf) - 1 - held_len)) > 0) {
+        memcpy(buf, held, held_len);
+        buf[held_len + (size_t)n] = '\0';
+        held_len = 0;
         char *p = buf;
         while (*p) {
-            /* Skip "> " prompt from MicroHs, we show our own */
-            if (p[0] == '>' && p[1] == ' ') {
+            size_t match = mhs_match_prompt(p);
+            if (match == MHS_PROMPT_LEN) {
                 prompted = 1;
-                p += 2;
+                p += match;
                 continue;
+            }
+            if (match > 0) {
+                memcpy(held, p, match);
+                held_len = match;
+                break;
             }
             /* The terminal driver echoes the line psnd wrote into the PTY, and
                psnd's editor has already drawn it. The echo can arrive split
@@ -589,26 +577,176 @@ static int mhs_pump_output(void) {
 }
 
 static void mhs_read_output(void) {
-    mhs_pump_output();
+    if (mhs_pump_output()) g_mhs_busy = 0;
+}
+
+/* Print the child's output until it prompts again. Returns 0 on timeout. */
+static int mhs_wait_prompt(int timeout_ms) {
+    for (int waited = 0; g_mhs_busy && waited < timeout_ms; waited += 10) {
+        struct pollfd pty = {g_mhs_pty_master, POLLIN, 0};
+        if (poll(&pty, 1, 10) > 0) mhs_read_output();
+        if (g_mhs_sigint) return 0;
+    }
+    return !g_mhs_busy;
+}
+
+/* Have the child run a command. Returns its REPL_CMD_* answer. */
+static int mhs_send_command(const char *cmd) {
+    static int unanswered;  /* commands that timed out, whose answers may still come */
+    if (g_mhs_cmd_fd < 0 || send(g_mhs_cmd_fd, cmd, strlen(cmd), 0) < 0) {
+        printf("MicroHs did not take the command\n");
+        return REPL_CMD_HANDLED;
+    }
+    unanswered++;
+
+    char answer = REPL_CMD_HANDLED;
+    for (int waited = 0; unanswered > 0 && waited < MHS_OUTPUT_TIMEOUT_MS; waited += 10) {
+        struct pollfd fds[2] = {{g_mhs_cmd_fd, POLLIN, 0}, {g_mhs_pty_master, POLLIN, 0}};
+        if (poll(fds, 2, 10) <= 0) continue;
+        if (fds[1].revents) mhs_read_output();
+        if ((fds[0].revents & POLLIN) && recv(g_mhs_cmd_fd, &answer, 1, 0) == 1) unanswered--;
+    }
+    mhs_read_output();  /* the command printed before it answered */
+    return unanswered > 0 ? REPL_CMD_HANDLED : answer;
+}
+
+/* Stop the running line. midiSleep notices the first request. MicroHs looks for
+   a signal only every 100000 reductions, which a loop that mostly sleeps takes
+   minutes to reach, but one that computes takes milliseconds. */
+static void mhs_stop_playback(void) {
+    mhs_read_output();
+    g_mhs_sigint = 0;
+    if (!g_mhs_busy) return;
+    mhs_send_command(MHS_CMD_INTERRUPT);
+    if (!mhs_wait_prompt(500)) {
+        kill(g_mhs_child_pid, SIGINT);
+        mhs_wait_prompt(MHS_OUTPUT_TIMEOUT_MS);
+    }
+    mhs_send_command(MHS_CMD_RESUME);
+}
+
+static void mhs_on_sigint(int sig) {
+    (void)sig;
+    g_mhs_sigint = 1;
 }
 
 /* Print the child's output until it prompts again, so a result lands under the
    line that produced it. The cap is for a line that runs long, such as one
-   playing a sequence: output left over is picked up on the next pass. */
+   playing a sequence: output left over is picked up on the next pass. Ctrl-C
+   stops the line. */
 static void mhs_drain_output(int timeout_ms) {
-    if (g_mhs_pty_master < 0) return;
-
-    for (int waited = 0; waited < timeout_ms; waited += 10) {
-        fd_set fds;
-        struct timeval tv = {0, 10 * 1000};
-        FD_ZERO(&fds);
-        FD_SET(g_mhs_pty_master, &fds);
-        if (select(g_mhs_pty_master + 1, &fds, NULL, NULL, &tv) > 0 &&
-            mhs_pump_output()) {
-            return;
-        }
+    struct sigaction sa, old_sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = mhs_on_sigint;
+    sigemptyset(&sa.sa_mask);
+    g_mhs_sigint = 0;
+    sigaction(SIGINT, &sa, &old_sa);
+    mhs_wait_prompt(timeout_ms);
+    if (g_mhs_sigint) {
+        mhs_stop_playback();
+        mhs_send_command(":panic");
     }
-    mhs_pump_output();
+    sigaction(SIGINT, &old_sa, NULL);
+}
+
+/* Send a line to MicroHs and print what it answers */
+static void mhs_send_line(const char *line) {
+    if (g_mhs_pty_master < 0) return;
+    mhs_expect_echo(line);
+    g_mhs_busy = 1;
+    write(g_mhs_pty_master, line, strlen(line));
+    write(g_mhs_pty_master, "\n", 1);
+    mhs_drain_output(MHS_OUTPUT_TIMEOUT_MS);
+}
+
+/**
+ * @brief Process MHS REPL command.
+ *
+ * @return REPL_CMD_HANDLED, REPL_CMD_QUIT, or REPL_CMD_NOT_CMD for MicroHs
+ */
+static int mhs_process_command(const char *input) {
+    /* Without a colon a word may be a Haskell name, so only these count */
+    static const char *const bare[] = {
+        "quit", "q", "exit", "panic", "p", "help", "h", "?", NULL};
+    const char *cmd = input;
+    if (cmd[0] == ':') {
+        cmd++;
+    } else {
+        int i = 0;
+        while (bare[i] && strcmp(cmd, bare[i]) != 0) i++;
+        if (!bare[i]) return REPL_CMD_NOT_CMD;
+    }
+
+    if (strcmp(cmd, "help") == 0 || strcmp(cmd, "h") == 0 || strcmp(cmd, "?") == 0) {
+        print_mhs_repl_help();
+        return REPL_CMD_HANDLED;
+    }
+
+    /* These act on this process: its theme, its terminal, or itself */
+    if (strcmp(cmd, "quit") == 0 || strcmp(cmd, "q") == 0 || strcmp(cmd, "exit") == 0 ||
+        strncmp(cmd, "theme", 5) == 0 || strncmp(cmd, "lang", 4) == 0 ||
+        strncmp(cmd, "play ", 5) == 0) {
+        return shared_process_command(NULL, input, mhs_stop_playback);
+    }
+
+    if (strcmp(cmd, "stop") == 0 || strcmp(cmd, "s") == 0 ||
+        strcmp(cmd, "panic") == 0 || strcmp(cmd, "p") == 0) {
+        mhs_stop_playback();
+    }
+    return mhs_send_command(input);
+}
+
+/* The child's side: run commands while the main thread is in MicroHs */
+static void *mhs_command_thread(void *arg) {
+    int fd = (int)(intptr_t)arg;
+    char cmd[2048];
+
+    for (;;) {
+        struct pollfd pfd = {fd, POLLIN, 0};
+        int ready = poll(&pfd, 1, 100);
+        ssize_t n = 0;
+        if (ready > 0) {
+            n = recv(fd, cmd, sizeof(cmd) - 1, 0);
+            if (n <= 0) return NULL;
+            cmd[n] = '\0';
+        }
+
+        char answer = REPL_CMD_HANDLED;
+        midi_ffi_lock();
+        if (!g_mhs_repl_shared) {
+            midi_ffi_unlock();
+            return NULL;
+        }
+        if (n == 0) {
+            shared_repl_link_check();
+        } else if (strcmp(cmd, MHS_CMD_INTERRUPT) == 0) {
+            midi_set_interrupt(1);
+        } else if (strcmp(cmd, MHS_CMD_RESUME) == 0) {
+            midi_set_interrupt(0);
+        } else {
+            answer = (char)shared_process_command(g_mhs_repl_shared, cmd, NULL);
+        }
+        fflush(stdout);
+        midi_ffi_unlock();
+        if (n > 0) send(fd, &answer, 1, 0);
+    }
+}
+
+static void mhs_start_command_thread(int fd) {
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    shared_repl_link_init_callbacks(g_mhs_repl_shared);
+
+    /* Leave SIGINT to the main thread, where it can end a blocking call */
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, &old);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, mhs_command_thread, (void *)(intptr_t)fd) == 0) {
+        pthread_detach(thread);
+    } else {
+        close(fd);
+    }
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
 
 /**
@@ -616,15 +754,17 @@ static void mhs_drain_output(int timeout_ms) {
  *
  * This function:
  * 1. Creates a pseudo-terminal (PTY) for MicroHs
- * 2. Forks a child process to run MicroHs with PTY as its terminal
- * 3. Child initializes MIDI (must happen after fork for libremidi to work)
+ * 2. Forks a child that runs this command again with the PTY as its terminal
+ * 3. Child execs psnd, since CoreFoundation aborts in a forked process that
+ *    has not called exec, and CoreMIDI uses it
  * 4. Parent runs psnd's REPL loop with syntax highlighting and completion
- * 5. Processes psnd commands locally, forwards others to MicroHs via PTY
+ * 5. Sends psnd commands to the child over a socket, and other lines to
+ *    MicroHs via the PTY
  *
  * Using a PTY instead of a pipe allows MicroHs's SimpleReadline to work
  * because it sees a real terminal (tcgetattr succeeds).
  */
-static int run_mhs_interactive_repl(int mhs_argc, char **mhs_argv, MhsReplArgs *args) {
+static int run_mhs_interactive_repl(int argc, char **argv, MhsReplArgs *args) {
     int result = 0;
     struct termios slave_termios;
     struct winsize ws;
@@ -655,37 +795,51 @@ static int run_mhs_interactive_repl(int mhs_argc, char **mhs_argv, MhsReplArgs *
         ws.ws_ypixel = 0;
     }
 
+    /* Datagrams, so each command stays one message */
+    int cmd_fds[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, cmd_fds) != 0) {
+        perror("socketpair");
+        return 1;
+    }
+    fcntl(cmd_fds[0], F_SETFD, FD_CLOEXEC);
+
     /* Fork with PTY - child gets slave side as stdin/stdout/stderr */
     g_mhs_child_pid = forkpty(&g_mhs_pty_master, NULL, &slave_termios, &ws);
 
     if (g_mhs_child_pid == -1) {
         fprintf(stderr, "Error: Failed to forkpty\n");
+        close(cmd_fds[0]);
+        close(cmd_fds[1]);
         return 1;
     }
 
     if (g_mhs_child_pid == 0) {
-        /* Child process: run MicroHs with PTY as terminal */
         /* forkpty already set up stdin/stdout/stderr to the slave PTY */
+        close(cmd_fds[0]);
+        char fd_text[16];
+        snprintf(fd_text, sizeof(fd_text), "%d", cmd_fds[1]);
+        set_env(MHS_REPL_CHILD_ENV, fd_text);
 
-        /* Initialize MIDI in child process (must happen after fork) */
-        if (setup_midi_for_repl(args) != 0) {
-            fprintf(stderr, "Warning: MIDI initialization failed in child\n");
+        char exe[1024];
+        char **child_argv = malloc(((size_t)argc + 2) * sizeof(char *));
+        if (child_argv && mhs_exe_path(exe, sizeof(exe)) == 0) {
+            child_argv[0] = exe;
+            memcpy(child_argv + 1, argv, (size_t)argc * sizeof(char *));
+            child_argv[argc + 1] = NULL;
+            execv(exe, child_argv);
         }
 
-        /* Run MicroHs */
-        int mhs_result = mhs_main(mhs_argc, mhs_argv);
-
-        /* Cleanup MIDI before exit */
-        cleanup_midi_for_repl();
-        _exit(mhs_result);
+        /* No path to exec: run in the forked process */
+        int child_result = mhs_repl_main(argc, argv);
+        fflush(NULL);
+        _exit(child_result);
     }
 
-    /* Parent process: run psnd REPL, communicate via PTY master */
-
-    /* Initialize Link callbacks */
-#ifdef PSND_SHARED_CONTEXT
-    shared_repl_link_init_callbacks(g_mhs_repl_shared);
-#endif
+    /* Parent process: run psnd REPL, communicate via PTY master. :lang execs
+       another psnd, and closing the PTY then ends the child. */
+    close(cmd_fds[1]);
+    g_mhs_cmd_fd = cmd_fds[0];
+    fcntl(g_mhs_pty_master, F_SETFD, FD_CLOEXEC);
 
     /* Initialize REPL editor */
     ReplLineEditor ed;
@@ -715,32 +869,9 @@ static int run_mhs_interactive_repl(int mhs_argc, char **mhs_argv, MhsReplArgs *
         printf("MHS REPL %s (type :help for psnd commands)\n", PSND_VERSION);
     }
 
-    /* Wait for MicroHs to start and print welcome message.
-     * MicroHs needs time to load cache (~2s) before printing welcome.
-     * Poll the PTY until we get output, with a reasonable timeout. */
-    {
-        int got_output = 0;
-        for (int i = 0; i < 100; i++) {  /* Up to 5 seconds */
-            usleep(MHS_REPL_DELAY); /* 50ms */
-
-            mhs_read_output();
-
-            /* After first output, wait a bit more for the rest */
-            if (!got_output) {
-                /* Use select to check for data */
-                fd_set fds;
-                struct timeval tv = {0, 0};
-                FD_ZERO(&fds);
-                FD_SET(g_mhs_pty_master, &fds);
-                if (select(g_mhs_pty_master + 1, &fds, NULL, NULL, &tv) > 0) {
-                    got_output = 1;
-                }
-            } else if (i > 10) {
-                /* Got output, waited 500ms more, proceed */
-                break;
-            }
-        }
-    }
+    /* Loading takes 0.3s, or about 10s when the libraries are compiled first */
+    g_mhs_busy = 1;
+    mhs_wait_prompt(MHS_START_TIMEOUT_MS);
 
     /* Enable raw mode for syntax-highlighted input */
     repl_enable_raw_mode();
@@ -755,47 +886,15 @@ static int run_mhs_interactive_repl(int mhs_argc, char **mhs_argv, MhsReplArgs *
         }
 
         if (input[0] == '\0') {
-            /* Empty line - still send newline to MHS */
-            if (g_mhs_pty_master >= 0) {
-                mhs_expect_echo("");
-                write(g_mhs_pty_master, "\n", 1);
-            }
-            mhs_drain_output(MHS_OUTPUT_TIMEOUT_MS);
+            mhs_send_line("");
             continue;
         }
 
         repl_add_history(&ed, input);
 
-        /* Process command */
         int cmd_result = mhs_process_command(input);
-
-        if (cmd_result == 1) {
-            /* Quit requested */
-            break;
-        }
-
-        if (cmd_result == 0) {
-            /* Command handled by psnd */
-#ifdef PSND_SHARED_CONTEXT
-            shared_repl_link_check();
-#endif
-            continue;
-        }
-
-        /* Pass input to MicroHs via PTY */
-        if (g_mhs_pty_master >= 0) {
-            mhs_expect_echo(input);
-            write(g_mhs_pty_master, input, strlen(input));
-            write(g_mhs_pty_master, "\n", 1);
-        }
-
-        /* Wait for the result rather than for a fixed interval */
-        mhs_drain_output(MHS_OUTPUT_TIMEOUT_MS);
-
-        /* Poll Link callbacks */
-#ifdef PSND_SHARED_CONTEXT
-        shared_repl_link_check();
-#endif
+        if (cmd_result == REPL_CMD_QUIT) break;
+        if (cmd_result == REPL_CMD_NOT_CMD) mhs_send_line(input);
     }
 
     /* Disable raw mode */
@@ -809,6 +908,9 @@ static int run_mhs_interactive_repl(int mhs_argc, char **mhs_argv, MhsReplArgs *
     /* Cleanup editor */
     repl_editor_cleanup(&ed);
     editor_ctx_free(&syntax_ctx);
+
+    /* A playing line would otherwise delay :quit until it ends */
+    mhs_stop_playback();
 
     /* Signal MHS to exit by sending :quit and closing PTY */
     if (g_mhs_pty_master >= 0) {
@@ -828,10 +930,8 @@ static int run_mhs_interactive_repl(int mhs_argc, char **mhs_argv, MhsReplArgs *
         g_mhs_child_pid = -1;
     }
 
-    /* Cleanup Link callbacks */
-#ifdef PSND_SHARED_CONTEXT
-    shared_repl_link_cleanup_callbacks();
-#endif
+    close(g_mhs_cmd_fd);
+    g_mhs_cmd_fd = -1;
 
     return result;
 }
@@ -874,11 +974,10 @@ static int needs_extraction(int argc, char **argv) {
 }
 #endif /* MHS_NO_COMPILATION */
 
-/* A source file passed to mhs by path is cached under that path ("Foo.hs"),
-   while the cache validator looks the entry up under the module's declared name
-   ("Foo"), finds nothing, and checks nothing. The file can then change and mhs
-   keeps running the code it compiled the first time. Naming the module instead,
-   with -i for the directory it sits in, keeps the checksum check alive. */
+/* Before 0.17, mhs cached a source file passed by path under that path
+   ("Foo.hs") but validated it under the declared name ("Foo"), so an edited file
+   kept running its old code. Passing the module name, with -i for its directory,
+   avoids that. 0.18 validates both forms. */
 typedef struct {
     int  ok;
     char module[256];
@@ -989,16 +1088,17 @@ static char **build_mhs_argv(MhsReplArgs *args, int *out_argc, char *path_buf1,
     char **new_argv = malloc((new_argc + 1) * sizeof(char *));
     if (!new_argv) return NULL;
 
-    int cold = mhs_cache_is_cold();
+    static MhsCache cache;
+    mhs_cache_init(&cache, args->mhs_argc, args->mhs_argv);
 
     int j = 0;
     new_argv[j++] = "mhs";
-    new_argv[j++] = cold ? "-C" : "-CR";
+    if (cache.flag[0]) new_argv[j++] = cache.flag;
 
 #ifdef MHS_USE_PKG
     snprintf(path_buf1, buf_size, "-a%s", VFS_VIRTUAL_ROOT);
     new_argv[j++] = path_buf1;
-    if (cold) {
+    if (cache.preload) {
         new_argv[j++] = "-pbase";
         new_argv[j++] = "-pmusic";
     }
@@ -1077,6 +1177,18 @@ int mhs_repl_main(int argc, char **argv) {
         return 0;
     }
 
+#ifndef _WIN32
+    const char *child_env = getenv(MHS_REPL_CHILD_ENV);
+    int repl_child = child_env != NULL;
+    int cmd_fd = repl_child ? atoi(child_env) : -1;
+    unsetenv(MHS_REPL_CHILD_ENV);
+    if (!repl_child && is_repl_mode(&args) && isatty(STDIN_FILENO)) {
+        int repl_result = run_mhs_interactive_repl(argc, argv, &args);
+        free_mhs_args(&args);
+        return repl_result;
+    }
+#endif
+
     /* Initialize VFS with embedded libraries */
     if (vfs_init() != 0) {
         fprintf(stderr, "Error: Failed to initialize MHS Virtual File System\n");
@@ -1084,16 +1196,13 @@ int mhs_repl_main(int argc, char **argv) {
         return 1;
     }
 
-    /* Check if running in interactive REPL mode on a TTY */
-    int interactive_repl = is_repl_mode(&args) && isatty(STDIN_FILENO);
-
-    /* Setup MIDI/audio - but NOT for interactive mode (child will do it after fork) */
-    if (!interactive_repl) {
-        if (setup_midi_for_repl(&args) != 0) {
-            free_mhs_args(&args);
-            return 1;
-        }
+    if (setup_midi_for_repl(&args) != 0) {
+        free_mhs_args(&args);
+        return 1;
     }
+#ifndef _WIN32
+    if (cmd_fd > 2) mhs_start_command_thread(cmd_fd);
+#endif
 
 #ifdef MHS_NO_COMPILATION
     /*
@@ -1144,19 +1253,10 @@ int mhs_repl_main(int argc, char **argv) {
         return 1;
     }
 
-    int result;
-    if (interactive_repl) {
-        /* Use enhanced REPL with PTY - MIDI init happens in child after fork */
-        result = run_mhs_interactive_repl(new_argc, new_argv, &args);
-    } else {
-        /* Non-interactive: run MHS directly */
-        result = mhs_main(new_argc, new_argv);
-    }
+    int result = mhs_main(new_argc, new_argv);
 
     free(new_argv);
-    if (!interactive_repl) {
-        cleanup_midi_for_repl();
-    }
+    cleanup_midi_for_repl();
     free_mhs_args(&args);
     return result;
 
@@ -1177,7 +1277,6 @@ int mhs_repl_main(int argc, char **argv) {
         /* Set MHSDIR to temp directory for cc to find runtime files */
         set_env("MHSDIR", temp_dir);
         linking_midi = 1;
-        interactive_repl = 0; /* Compilation mode, not REPL */
     } else {
         /* Use VFS - set MHSDIR to virtual root */
         set_env("MHSDIR", VFS_VIRTUAL_ROOT);
@@ -1218,11 +1317,12 @@ int mhs_repl_main(int argc, char **argv) {
         return 1;
     }
 
-    int cold = mhs_cache_is_cold();
+    MhsCache cache;
+    mhs_cache_init(&cache, args.mhs_argc, args.mhs_argv);
 
     int j = 0;
     new_argv[j++] = "mhs";
-    new_argv[j++] = cold ? "-C" : "-CR";
+    if (cache.flag[0]) new_argv[j++] = cache.flag;
 
 #ifdef MHS_USE_PKG
     if (temp_dir) {
@@ -1231,7 +1331,7 @@ int mhs_repl_main(int argc, char **argv) {
         snprintf(path_arg1, sizeof(path_arg1), "-a%s", VFS_VIRTUAL_ROOT);
     }
     new_argv[j++] = path_arg1;
-    if (cold) {
+    if (cache.preload) {
         new_argv[j++] = "-pbase";
         new_argv[j++] = "-pmusic";
     }
@@ -1291,14 +1391,7 @@ int mhs_repl_main(int argc, char **argv) {
     new_argv[j] = NULL;
     new_argc = j;
 
-    int result;
-    if (interactive_repl) {
-        /* Use enhanced REPL with PTY - MIDI init happens in child after fork */
-        result = run_mhs_interactive_repl(new_argc, new_argv, &args);
-    } else {
-        /* Non-interactive: run MHS directly */
-        result = mhs_main(new_argc, new_argv);
-    }
+    int result = mhs_main(new_argc, new_argv);
 
     free(new_argv);
 
@@ -1306,9 +1399,7 @@ int mhs_repl_main(int argc, char **argv) {
         vfs_cleanup_temp(temp_dir);
     }
 
-    if (!interactive_repl) {
-        cleanup_midi_for_repl();
-    }
+    cleanup_midi_for_repl();
     free_mhs_args(&args);
 
     return result;
@@ -1389,16 +1480,18 @@ int mhs_play_main(int argc, char **argv) {
         return 1;
     }
 
-    int cold = mhs_cache_is_cold();
+    MhsCache cache;
+    char *const cache_args[] = {"mhs", (char *)input_file};
+    mhs_cache_init(&cache, 2, cache_args);
 
     int j = 0;
     new_argv[j++] = "mhs";
-    new_argv[j++] = cold ? "-C" : "-CR";
+    if (cache.flag[0]) new_argv[j++] = cache.flag;
 
 #ifdef MHS_USE_PKG
     snprintf(path_arg1, sizeof(path_arg1), "-a%s", VFS_VIRTUAL_ROOT);
     new_argv[j++] = path_arg1;
-    if (cold) {
+    if (cache.preload) {
         new_argv[j++] = "-pbase";
         new_argv[j++] = "-pmusic";
     }
