@@ -68,6 +68,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 - **`psnd mhs -p N` never opened a port**: it checked `N` against a port list it had not read yet.
 
+- **`:sf` failed unless a soundfont was given at startup**: the synth was not initialized. This affected every REPL that uses the shared commands.
+
 - **The MHS REPL took 3s to start** even when MicroHs was ready in under 1s, and discarded keys typed meanwhile. It now waits for the first prompt.
 
 - **The MHS REPL played nothing on macOS**: it ran MicroHs in a forked process without `exec`, where CoreMIDI could not open the default port. `midiIsOpen` was `False` and `midiListPorts` could crash. The child now runs `psnd` again.

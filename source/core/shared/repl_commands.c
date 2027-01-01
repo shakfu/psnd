@@ -33,6 +33,7 @@
  * ============================================================================ */
 
 #ifdef BUILD_FLUID_BACKEND
+#define builtin_synth_init()              shared_fluid_init()
 #define builtin_synth_load_soundfont(p)   shared_fluid_load_soundfont(p)
 #define builtin_synth_has_soundfont()     shared_fluid_has_soundfont()
 #define builtin_synth_get_preset_count()  shared_fluid_get_preset_count()
@@ -40,6 +41,7 @@
 #define builtin_synth_enable()            shared_fluid_enable()
 #define builtin_synth_disable()           shared_fluid_disable()
 #else
+#define builtin_synth_init()              shared_tsf_init()
 #define builtin_synth_load_soundfont(p)   shared_tsf_load_soundfont(p)
 #define builtin_synth_has_soundfont()     shared_tsf_has_soundfont()
 #define builtin_synth_get_preset_count()  shared_tsf_get_preset_count()
@@ -195,7 +197,7 @@ int shared_process_command(SharedContext* ctx, const char* input,
         if (*path == '\0') {
             printf("Usage: :sf PATH\n");
         } else {
-            if (builtin_synth_load_soundfont(path) == 0) {
+            if (builtin_synth_init() == 0 && builtin_synth_load_soundfont(path) == 0) {
                 printf("Loaded soundfont: %s\n", path);
                 if (builtin_synth_enable() == 0) {
                     ctx->builtin_synth_enabled = 1;
