@@ -28,6 +28,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ### Changed
 
+- **The default release archive has all release features**: `psnd-<version>-<target>` is now the FluidSynth + Csound + web build. The TinySoundFont build it used to hold is now `psnd-<version>-<target>-tsf`, and `-fluid-csound-web` is gone. `scripts/build_release.py` builds the full variant by default and resets cached options, so a reused build directory cannot change what is packaged.
+
 - **`MHS_EMBED_MODE=PKG` and `SRC` are disabled**: they make `psnd` ~11MB larger than the `_ZSTD` modes and start no faster. `-DMHS_ALLOW_UNCOMPRESSED=ON` re-enables them.
 
 - **Vendored MicroHs 0.16.5.0 -> 0.18.8.0**: a cold `psnd mhs -r` drops from 5.5s to 2.3s, and the `psnd` binary grows from 8.3MB to 9.3MB. `Int` arithmetic wraps on overflow again instead of raising. MIDI imports are now marked `unsafe`, because 0.18 can run unmarked ones on other OS threads and `midi_ffi.c` has no locks. In an existing checkout, delete `source/thirdparty/MicroHs/bin/` before building, or the old compiler stays in use. New tests cover the REPL and `-o` executables. See `docs/dev/updating-microhs.md`.

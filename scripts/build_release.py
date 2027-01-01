@@ -10,7 +10,7 @@ This is the single build entry point shared by CI and the release workflow:
     which the publish job attaches to the GitHub release.
 
 It also works locally with zero arguments: it auto-detects the host target,
-builds the default (TinySoundFont) variant, runs the test suite, smoke-tests
+builds the default full-featured variant, runs the test suite, smoke-tests
 the binary, and writes the archive to `dist/`.
 
 Steps: configure (CMake, Release) -> build -> ctest -> smoke (`psnd -V`) ->
@@ -36,9 +36,24 @@ from typing import Optional
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# variant -> extra CMake configure flags. "tsf" is the default, self-contained
-# TinySoundFont build and is the one shipped as the bare `psnd-<ver>-<target>`
-# asset; other variants append their name to the archive stem.
+# The packaged default has every release feature, unlike plain `make`. It ships as
+# the bare `psnd-<ver>-<target>` archive; other variants append their name.
+DEFAULT_VARIANT = "fluid-csound-web"
+
+# CMake caches options, so a reused build dir would otherwise keep features from
+# the previous variant. Variant flags come later on the command line and win.
+BASE_FLAGS = [
+    "-DBUILD_CSOUND_BACKEND=OFF",
+    "-DBUILD_FLUID_BACKEND=OFF",
+    "-DBUILD_WEB_HOST=OFF",
+    "-DBUILD_WEBVIEW_HOST=OFF",
+    "-DBUILD_MINIHOST_BACKEND=OFF",
+    "-DENABLE_MHS_INTEGRATION=ON",
+    "-DMHS_EMBED_MODE=PKG_ZSTD",
+    "-DMHS_ENABLE_COMPILATION=ON",
+]
+
+# variant -> extra CMake configure flags
 VARIANT_FLAGS: dict[str, list[str]] = {
     "tsf": [],
     "tsf-csound": ["-DBUILD_CSOUND_BACKEND=ON"],
@@ -121,6 +136,7 @@ def configure(build_dir: Path, variant: str, extra: list[str]) -> None:
         str(build_dir),
         "-DCMAKE_BUILD_TYPE=Release",
         "-DBUILD_TESTING=ON",
+        *BASE_FLAGS,
         *VARIANT_FLAGS[variant],
         *extra,
     ]
@@ -181,7 +197,7 @@ def package(
 ) -> Path:
     """Stage the binary (optionally stripped) and produce a versioned archive."""
     stem = f"psnd-{version}-{target}"
-    if variant != "tsf":
+    if variant != DEFAULT_VARIANT:
         stem += f"-{variant}"
 
     stage_dir = ROOT / "stage"
@@ -241,9 +257,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     parser.add_argument(
         "--variant",
-        default="tsf",
+        default=DEFAULT_VARIANT,
         choices=sorted(VARIANT_FLAGS),
-        help="Build variant (default: tsf, the self-contained TSF build).",
+        help="Build variant (default: %(default)s, the full-featured build).",
     )
     parser.add_argument(
         "--target",

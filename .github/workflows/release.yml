@@ -108,9 +108,9 @@ jobs:
 
       - name: build + package
         # build_release.py configures (Release), builds, runs ctest, smoke-tests
-        # `psnd -V`, strips, and writes the versioned archive. The default `tsf`
-        # variant is named psnd-<version>-<target>.{tar.gz,zip}; every other
-        # variant appends its name, e.g. psnd-<version>-<target>-fluid-csound.*.
+        # `psnd -V`, strips, and writes the versioned archive. The full
+        # `fluid-csound-web` variant is named psnd-<version>-<target>.{tar.gz,zip};
+        # every other variant appends its name, e.g. psnd-<version>-<target>-tsf.*.
         # On Windows the Csound variants trigger CMake's winflexbison download.
         run: python3 scripts/build_release.py --variant ${{ matrix.variant }} --target ${{ matrix.target }}
 

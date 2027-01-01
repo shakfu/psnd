@@ -105,6 +105,13 @@ vcpkg install winflexbison
 
 ## Building
 
+There are two recommended builds:
+
+- **Packaged release**: FluidSynth, Csound, the web UI and all five languages. This is the `psnd-<version>-<target>` archive on the releases page. `python3 scripts/build_release.py` builds and tests it, then writes it to `dist/`. `make full` builds the same features without packaging.
+- **Development**: `make` builds a subset, with TinySoundFont and all five languages. It compiles faster.
+
+Neither includes the optional features under "CMake options" below, the plugin host, or the experimental webview.
+
 Build presets select the synthesizer backend and optional features:
 
 | Target | Alias | Description |
@@ -115,7 +122,7 @@ Build presets select the synthesizer backend and optional features:
 | `make psnd-fluid-csound` | | FluidSynth + Csound |
 | `make psnd-tsf-web` | `make web` | TinySoundFont + Web UI |
 | `make psnd-fluid-web` | | FluidSynth + Web UI |
-| `make psnd-fluid-csound-web` | `make full` | Everything |
+| `make psnd-fluid-csound-web` | `make full` | FluidSynth + Csound + Web UI (packaged release) |
 | `make psnd-minihost` | `make minihost` | TinySoundFont + audio plugin host |
 | `make psnd-minihost-csound` | | TinySoundFont + plugin host + Csound |
 
@@ -157,7 +164,6 @@ cmake -B build -DBUILD_WEB_HOST=ON       # Enable web server mode
 cmake -B build -DBUILD_WEBVIEW_HOST=ON   # Enable native webview mode
 cmake -B build -DBUILD_OSC=ON            # Enable OSC (Open Sound Control) support
 cmake -B build -DBUILD_PLUGIN_SQLITE=ON  # Enable SQLite FTS5 search index
-cmake -B build -DLOKI_EMBED_XTERM=ON     # Embed xterm.js in binary (no CDN)
 ```
 
 ## Usage
@@ -444,7 +450,7 @@ Open the URL printed at startup, or pass `--web-open` to have psnd hand it to th
 
 **Build requirement:** Web mode requires building with `-DBUILD_WEB_HOST=ON`.
 
-**Embedded mode:** Build with `-DLOKI_EMBED_XTERM=ON` to embed xterm.js in the binary, eliminating CDN dependency for offline use.
+**Offline use:** xterm.js is embedded in the binary, so no CDN is needed.
 
 ### Native Webview Mode
 
@@ -1379,7 +1385,7 @@ psnd optionally supports [Csound](https://csound.com/) as an advanced synthesis 
 ### Building with Csound
 
 ```bash
-make csound       # Build with Csound backend (~4.4MB binary)
+make csound       # Build with Csound backend (~12.8MB binary)
 ```
 
 ### Quick Start
