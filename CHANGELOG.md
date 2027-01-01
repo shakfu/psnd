@@ -22,6 +22,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ## [Unreleased]
 
+### Changed
+
+- **spore updated from 0.3.0 to 0.4.0**: the web host now gets its session token from `spore_random()` instead of its own code for each platform.
+
 ### Fixed
 
 - **`-DBUILD_OSC=ON` builds with tests enabled**: `osc.h` includes `lo/lo.h`, but the `shared` target kept that include path private, so `test_osc` did not compile.

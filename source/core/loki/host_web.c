@@ -16,8 +16,6 @@
 
 #ifdef LOKI_WEB_HOST
 
-#define _CRT_RAND_S /* rand_s, before stdlib.h */
-
 #include "host_web.h"
 #include "host.h"
 #include "session.h"
@@ -79,9 +77,6 @@ typedef struct {
 
     /* Access control */
     char token[WEB_HOST_TOKEN_LEN]; /* Per-session auth token */
-    char origin_ip[40];             /* Our own origin, by address and by name */
-    char origin_name[40];
-    const char *origins[3];         /* The two above; spore keeps the pointer */
 
     /* Render state */
     int needs_render;               /* Flag to push update to client */
@@ -290,19 +285,7 @@ static int web_host_authorize(WebHostData *data, spore_req *req, spore_resp *res
  * rather than serving on a predictable token. */
 static int web_host_make_token(char token[WEB_HOST_TOKEN_LEN]) {
     unsigned char bytes[(WEB_HOST_TOKEN_LEN - 1) / 2];
-#ifdef _WIN32
-    for (size_t i = 0; i < sizeof(bytes); i++) {
-        unsigned int r;
-        if (rand_s(&r) != 0) return -1;
-        bytes[i] = (unsigned char)r;
-    }
-#else
-    FILE *f = fopen("/dev/urandom", "rb");
-    if (!f) return -1;
-    size_t n = fread(bytes, 1, sizeof(bytes), f);
-    fclose(f);
-    if (n != sizeof(bytes)) return -1;
-#endif
+    if (spore_random(bytes, sizeof(bytes)) != 0) return -1;
     for (size_t i = 0; i < sizeof(bytes); i++) {
         snprintf(token + 2 * i, 3, "%02x", bytes[i]);
     }
@@ -437,15 +420,13 @@ EditorHost *editor_host_web_create(int port) {
     }
 
     /* By default spore also accepts pages of other servers on localhost. */
-    snprintf(data->origin_ip, sizeof(data->origin_ip),
-             "http://127.0.0.1:%d", data->port);
-    snprintf(data->origin_name, sizeof(data->origin_name),
-             "http://localhost:%d", data->port);
-    data->origins[0] = data->origin_ip;
-    data->origins[1] = data->origin_name;
+    char origin_ip[40], origin_name[40];
+    snprintf(origin_ip, sizeof(origin_ip), "http://127.0.0.1:%d", data->port);
+    snprintf(origin_name, sizeof(origin_name), "http://localhost:%d", data->port);
+    const char *origins[] = {origin_ip, origin_name, NULL};
     spore_config config = {
         .port = (uint16_t)data->port,
-        .origins = data->origins,
+        .origins = origins,
         .origins_only = 1,
         .max_header = WEB_HOST_MAX_HEADER,
     };
