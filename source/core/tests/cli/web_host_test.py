@@ -25,12 +25,12 @@ PSND = ""
 class WebSocket:
     """Minimal client: short masked text frames out, unfragmented frames in."""
 
-    def __init__(self, port, query="", origin=None):
+    def __init__(self, port, query="", origin=None, host=None):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=10)
         key = base64.b64encode(os.urandom(16)).decode()
         lines = [
             f"GET /ws{query} HTTP/1.1",
-            f"Host: 127.0.0.1:{port}",
+            f"Host: {host or f'127.0.0.1:{port}'}",
             "Upgrade: websocket",
             "Connection: Upgrade",
             "Sec-WebSocket-Version: 13",
@@ -127,6 +127,26 @@ class WebHostTest(unittest.TestCase):
             with self.subTest(origin=origin):
                 ws = self.websocket(f"?token={self.token}", origin)
                 self.assertEqual(ws.status, 403)
+
+    def test_websocket_with_another_host_name_is_refused(self):
+        # DNS rebinding: the attacker's name resolves to 127.0.0.1.
+        host = f"example.test:{self.port}"
+        for origin in (None, f"http://{host}"):
+            with self.subTest(origin=origin):
+                ws = self.websocket(f"?token={self.token}", origin, host)
+                self.assertEqual(ws.status, 403)
+
+    def test_websocket_from_the_localhost_name(self):
+        name = f"localhost:{self.port}"
+        ws = self.websocket(f"?token={self.token}", f"http://{name}", name)
+        self.assertEqual(ws.status, 101)
+
+    def test_second_server_on_the_port_fails(self):
+        second = subprocess.run(
+            [PSND, "--web", "--web-port", str(self.port)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn(f"port {self.port}", second.stderr)
 
     def test_page_is_complete_and_not_cached(self):
         status, headers, page = self.get(f"/?token={self.token}")

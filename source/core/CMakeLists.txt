@@ -171,11 +171,10 @@ function(psnd_build_loki)
         ${PSND_CORE_DIR}/loki/soundfont.c
     )
 
-    # Web host sources (mongoose-based HTTP/WebSocket server)
+    # Web host sources (HTTP/WebSocket server)
     if(BUILD_WEB_HOST)
         list(APPEND LOKI_CORE_SOURCES
             ${PSND_CORE_DIR}/loki/host_web.c
-            ${PSND_ROOT_DIR}/source/thirdparty/mongoose-7.20/mongoose.c
         )
     endif()
 
@@ -218,14 +217,10 @@ function(psnd_build_loki)
         psnd_generate_xterm_header()
     endif()
 
-    # Web host configuration (mongoose-based HTTP/WebSocket server)
+    # Web host configuration (HTTP/WebSocket server)
     if(BUILD_WEB_HOST)
         target_compile_definitions(libloki PUBLIC LOKI_WEB_HOST)
-        # Disable mongoose debug logging
-        target_compile_definitions(libloki PRIVATE MG_ENABLE_LOG=0)
-        target_include_directories(libloki PRIVATE
-            ${PSND_ROOT_DIR}/source/thirdparty/mongoose-7.20
-        )
+        target_link_libraries(libloki PRIVATE spore)
     endif()
 
     # Webview host configuration (native webview window)

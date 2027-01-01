@@ -1,6 +1,6 @@
 /* host_web.h - Web server host interface for running the editor
  *
- * This module provides a mongoose-based HTTP/WebSocket host, enabling:
+ * This module provides an HTTP/WebSocket host, reachable only from this machine, enabling:
  * - Browser-based editing via an xterm.js frontend
  * - JSON-RPC over WebSocket for event handling
  * - Snapshot-based rendering pushed to connected clients
@@ -32,12 +32,10 @@ extern "C" {
  * Access control: a random per-session token is generated at creation and
  * required on every request; WebSocket handshakes must also be same-origin.
  *
- * @param bind_addr Address to bind (NULL or empty for "127.0.0.1"). Use
- *                  "0.0.0.0" only to deliberately expose the editor.
  * @param port      Port to listen on (e.g., 8080)
  * @return Host instance, or NULL on error
  */
-EditorHost *editor_host_web_create(const char *bind_addr, int port);
+EditorHost *editor_host_web_create(int port);
 
 /**
  * Get the port the web host is listening on.
@@ -55,13 +53,12 @@ int editor_host_web_get_port(EditorHost *host);
  * This is a convenience function that creates a session and runs until
  * the session quits or an error occurs. It prints the URL to stdout.
  *
- * @param bind_addr    Address to bind (NULL or empty for "127.0.0.1")
  * @param port         Port to listen on
  * @param open_browser Non-zero to hand the tokenized URL to the default browser
  * @param config       Session configuration
  * @return Exit code (0 on success)
  */
-int editor_host_web_run(const char *bind_addr, int port, int open_browser,
+int editor_host_web_run(int port, int open_browser,
                         const EditorConfig *config);
 
 #endif /* LOKI_WEB_HOST */

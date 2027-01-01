@@ -1,7 +1,7 @@
 /* host_web_ui.h - Shared embedded HTML UI for web and webview hosts
  *
  * This header contains the embedded xterm.js-based UI used by both:
- * - host_web.c (mongoose HTTP/WebSocket server)
+ * - host_web.c (HTTP/WebSocket server)
  * - host_webview.cpp (native webview window)
  *
  * The JavaScript code detects the environment and uses:

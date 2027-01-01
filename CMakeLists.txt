@@ -33,7 +33,7 @@ option(BUILD_CSOUND_BACKEND "Build with Csound synthesis backend (requires libsn
 option(BUILD_FLUID_BACKEND "Build with FluidSynth synthesis backend" OFF)
 option(BUILD_MINIHOST_BACKEND "Build with minihost VST/AU plugin support (fetches JUCE)" OFF)
 option(BUILD_TESTING "Build tests (default on)" ON)
-option(BUILD_WEB_HOST "Build web server host with mongoose" OFF)
+option(BUILD_WEB_HOST "Build web server host (--web)" OFF)
 option(BUILD_WEBVIEW_HOST "Build native webview host (--native, experimental)" OFF)
 # Lua sandbox is ON by default: the editor auto-loads .psnd/init.lua and
 # project Lua, so an unsandboxed interpreter would make opening any file/repo

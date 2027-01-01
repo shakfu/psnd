@@ -1,7 +1,7 @@
-/* host_web.c - Mongoose-based web server host implementation
+/* host_web.c - Web server host implementation
  *
  * Provides HTTP/WebSocket server for browser-based editing.
- * Uses mongoose library for networking.
+ * Uses the spore library, which accepts only clients on this machine.
  *
  * WebSocket API (/ws):
  *   {"cmd": "event", "type": "key" | "mouse", ...}
@@ -16,6 +16,8 @@
 
 #ifdef LOKI_WEB_HOST
 
+#define _CRT_RAND_S /* rand_s, before stdlib.h */
+
 #include "host_web.h"
 #include "host.h"
 #include "session.h"
@@ -23,8 +25,10 @@
 #include "json.h"
 #include "jsonrpc.h"
 #include "lang_bridge.h"
-#include "mongoose.h"
+#include "spore.h"
+#include "spore_ws.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,21 +53,18 @@
 #define WEB_HOST_DEFAULT_PORT 8080
 #define WEB_HOST_POLL_MS 50
 
-/* Default bind address. Loopback only: the editor exposes file access and code
- * evaluation, so it must not be reachable from the network unless the user
- * explicitly opts in with --web-host. */
-#define WEB_HOST_DEFAULT_BIND "127.0.0.1"
+/* A browser sends the cookies of every server on localhost to this one. */
+#define WEB_HOST_MAX_HEADER (32 * 1024)
 
-/* Session token: 32 random alphanumeric chars + NUL. Required on
- * every request to stop other local users and cross-site requests from driving the editor. */
+/* Session token: 32 hex digits + NUL. Required on every request to stop other
+ * local users and cross-site requests from driving the editor. */
 #define WEB_HOST_TOKEN_LEN 33
 
 /* ======================= Web Host Data ===================================== */
 
 typedef struct {
-    struct mg_mgr mgr;              /* Mongoose event manager */
-    struct mg_connection *listener; /* HTTP listener connection */
-    struct mg_connection *ws_conn;  /* Active WebSocket connection (single client) */
+    spore_server *server;           /* HTTP server */
+    spore_ws *ws;                   /* Latest WebSocket client; gets the updates */
     EditorSession *session;         /* Editor session (set by host loop) */
 
     /* Event queue from WebSocket */
@@ -73,12 +74,14 @@ typedef struct {
     psnd_mutex_t queue_mutex;
 
     /* Configuration */
-    char bind_addr[64];             /* Bind address (default 127.0.0.1) */
     int port;                       /* Listening port */
     int running;                    /* Continue running flag */
 
     /* Access control */
     char token[WEB_HOST_TOKEN_LEN]; /* Per-session auth token */
+    char origin_ip[40];             /* Our own origin, by address and by name */
+    char origin_name[40];
+    const char *origins[3];         /* The two above; spore keeps the pointer */
 
     /* Render state */
     int needs_render;               /* Flag to push update to client */
@@ -120,7 +123,7 @@ static int web_host_dequeue_event(WebHostData *data, EditorEvent *event) {
 /* ======================= WebSocket Message Processing ====================== */
 
 /* Parse WebSocket JSON and queue appropriate event or handle command */
-static void web_host_process_message(WebHostData *data, struct mg_connection *c,
+static void web_host_process_message(WebHostData *data, spore_ws *ws,
                                      const char *msg, size_t len) {
     /* Parse JSON */
     char *json_str = malloc(len + 1);
@@ -212,16 +215,17 @@ static void web_host_process_message(WebHostData *data, struct mg_connection *c,
                     json_kv_string(&jb, "content", content);
                     json_object_end(&jb);
 
-                    mg_ws_send(c, json_builder_get(&jb), strlen(json_builder_get(&jb)),
-                              WEBSOCKET_OP_TEXT);
+                    spore_ws_send(ws, SPORE_WS_TEXT, json_builder_get(&jb),
+                                  strlen(json_builder_get(&jb)));
                     json_builder_free(&jb);
                     free(content);
                 }
                 fclose(f);
             } else {
                 /* Send error */
-                mg_ws_send(c, "{\"type\":\"error\",\"text\":\"File not found\"}",
-                          40, WEBSOCKET_OP_TEXT);
+                static const char err[] =
+                    "{\"type\":\"error\",\"text\":\"File not found\"}";
+                spore_ws_send(ws, SPORE_WS_TEXT, err, sizeof(err) - 1);
             }
         }
     }
@@ -231,7 +235,7 @@ static void web_host_process_message(WebHostData *data, struct mg_connection *c,
 
 /* Send ViewModel snapshot to WebSocket client */
 static void web_host_send_snapshot(WebHostData *data) {
-    if (!data->ws_conn || !data->session) return;
+    if (!data->ws || !data->session) return;
 
     EditorViewModel *vm = editor_session_snapshot(data->session);
     if (!vm) return;
@@ -247,7 +251,7 @@ static void web_host_send_snapshot(WebHostData *data) {
     char *response = malloc(total_len);
     if (response) {
         snprintf(response, total_len, "{\"type\":\"update\",\"viewmodel\":%s}", vm_json);
-        mg_ws_send(data->ws_conn, response, strlen(response), WEBSOCKET_OP_TEXT);
+        spore_ws_send(data->ws, SPORE_WS_TEXT, response, strlen(response));
         free(response);
     }
 
@@ -266,118 +270,97 @@ static int web_host_secret_eq(const char *a, const char *b, size_t len) {
     return diff == 0;
 }
 
-/* Check the session token, supplied either as an "X-Psnd-Token" header or as a
- * "token" query parameter (browsers cannot set headers on a WebSocket
- * handshake, so the query form is required for /ws). */
-static int web_host_token_ok(WebHostData *data, struct mg_http_message *hm) {
+/* Check the "token" query parameter: a browser cannot add a header to a page
+ * load or a WebSocket handshake. Replies with 403 if it is wrong. */
+static int web_host_authorize(WebHostData *data, spore_req *req, spore_resp *resp) {
+    static const char msg[] = "Forbidden. Open the full URL that psnd printed, "
+                              "including ?token=...\n";
     char supplied[WEB_HOST_TOKEN_LEN];
-    size_t want = strlen(data->token);
+    long n = spore_query_get(req, "token", supplied, sizeof(supplied));
 
-    struct mg_str *hdr = mg_http_get_header(hm, "X-Psnd-Token");
-    if (hdr && hdr->len == want &&
-        web_host_secret_eq(hdr->buf, data->token, want)) {
+    if (n == WEB_HOST_TOKEN_LEN - 1 &&
+        web_host_secret_eq(supplied, data->token, (size_t)n)) {
         return 1;
     }
-
-    int n = mg_http_get_var(&hm->query, "token", supplied, sizeof(supplied));
-    if (n == (int)want && web_host_secret_eq(supplied, data->token, want)) {
-        return 1;
-    }
-
+    spore_reply(resp, 403, "text/plain", msg, sizeof(msg) - 1);
     return 0;
 }
 
-/* Reject cross-origin WebSocket handshakes.
- *
- * A browser always sends Origin on a WebSocket handshake, so any request
- * carrying an Origin that is not our own is a page on another site trying to
- * drive this editor (cross-site WebSocket hijacking). Requests with no Origin
- * are non-browser clients, which cannot be used for that attack and are still
- * gated by the token. */
-static int web_host_origin_ok(struct mg_http_message *hm) {
-    struct mg_str *origin = mg_http_get_header(hm, "Origin");
-    if (!origin) return 1; /* Non-browser client; token check still applies */
-
-    struct mg_str *host = mg_http_get_header(hm, "Host");
-    if (!host) return 0;
-
-    /* Compare the authority portion of Origin ("scheme://authority") against
-     * the Host header. */
-    size_t prefix = 0;
-    for (size_t i = 0; i + 3 <= origin->len; i++) {
-        if (memcmp(origin->buf + i, "://", 3) == 0) {
-            prefix = i + 3;
-            break;
-        }
+/* Fill `token` with random hex digits. Returns -1 without a secure source,
+ * rather than serving on a predictable token. */
+static int web_host_make_token(char token[WEB_HOST_TOKEN_LEN]) {
+    unsigned char bytes[(WEB_HOST_TOKEN_LEN - 1) / 2];
+#ifdef _WIN32
+    for (size_t i = 0; i < sizeof(bytes); i++) {
+        unsigned int r;
+        if (rand_s(&r) != 0) return -1;
+        bytes[i] = (unsigned char)r;
     }
-    if (prefix == 0) return 0; /* Malformed or opaque origin ("null") */
-
-    struct mg_str authority = mg_str_n(origin->buf + prefix, origin->len - prefix);
-    return mg_strcasecmp(authority, *host) == 0;
+#else
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (!f) return -1;
+    size_t n = fread(bytes, 1, sizeof(bytes), f);
+    fclose(f);
+    if (n != sizeof(bytes)) return -1;
+#endif
+    for (size_t i = 0; i < sizeof(bytes); i++) {
+        snprintf(token + 2 * i, 3, "%02x", bytes[i]);
+    }
+    return 0;
 }
 
-static void send_forbidden(struct mg_connection *c) {
-    mg_http_reply(c, 403, "Content-Type: text/plain\r\n",
-                  "Forbidden. Open the full URL that psnd printed, "
-                  "including ?token=...\n");
+/* ======================= Routes ============================================ */
+
+static void web_host_on_message(spore_ws *ws, int type, char *msg, size_t len,
+                                void *ud) {
+    (void)type;
+    web_host_process_message((WebHostData *)ud, ws, msg, len);
 }
 
-/* mg_http_reply "%M" printer for the embedded page. */
-static size_t print_page(void (*out)(char, void *), void *arg, va_list *ap) {
-    size_t n = 0;
-    (void)ap;
+static void web_host_on_close(spore_ws *ws, int code, void *ud) {
+    WebHostData *data = (WebHostData *)ud;
+    (void)code;
+    if (ws == data->ws) data->ws = NULL;
+    spore_ws_release(ws);
+}
+
+/* This connection can drive the whole editor. spore has checked its Origin
+ * against the two in editor_host_web_create(). */
+static void web_host_route_ws(spore_req *req, spore_resp *resp, void *ud) {
+    WebHostData *data = (WebHostData *)ud;
+    static const spore_ws_config config = {
+        .on_message = web_host_on_message,
+        .on_close = web_host_on_close,
+    };
+    if (!web_host_authorize(data, req, resp)) return;
+
+    spore_ws *ws = spore_ws_accept(req, resp, &config, data);
+    if (!ws) return;
+    data->ws = ws;
+    data->needs_render = 1; /* Send initial state */
+}
+
+static void web_host_route_page(spore_req *req, spore_resp *resp, void *ud) {
+    if (!web_host_authorize((WebHostData *)ud, req, resp)) return;
+
+    spore_buf page = {0};
     for (size_t i = 0; i < EMBEDDED_HTML_PART_COUNT; i++) {
-        n += mg_xprintf(out, arg, "%s", EMBEDDED_HTML_PARTS[i]);
+        spore_buf_puts(&page, EMBEDDED_HTML_PARTS[i]);
     }
-    return n;
+    if (page.err) {
+        spore_reply(resp, 500, "text/plain", "Out of memory\n", 14);
+    } else {
+        /* The URL carries the token: keep it out of caches and Referer. */
+        spore_set_header(resp, "Cache-Control", "no-store");
+        spore_set_header(resp, "Referrer-Policy", "no-referrer");
+        spore_reply(resp, 200, "text/html", page.ptr, page.len);
+    }
+    spore_buf_free(&page);
 }
 
-/* ======================= Mongoose Event Handler ============================ */
-
-static void web_host_handler(struct mg_connection *c, int ev, void *ev_data) {
-    WebHostData *data = (WebHostData *)c->fn_data;
-
-    if (ev == MG_EV_HTTP_MSG) {
-        struct mg_http_message *hm = (struct mg_http_message *)ev_data;
-
-        if (!web_host_token_ok(data, hm)) {
-            send_forbidden(c);
-            return;
-        }
-
-        /* This connection can drive the whole editor, so it must also be
-         * same-origin. */
-        if (mg_match(hm->uri, mg_str("/ws"), NULL)) {
-            if (!web_host_origin_ok(hm)) {
-                send_forbidden(c);
-                return;
-            }
-            mg_ws_upgrade(c, hm, NULL);
-            data->ws_conn = c;
-            data->needs_render = 1; /* Send initial state */
-            return;
-        }
-
-        if (mg_match(hm->uri, mg_str("/"), NULL)) {
-            /* The URL carries the token: keep it out of caches and Referer. */
-            mg_http_reply(c, 200,
-                          "Content-Type: text/html\r\n"
-                          "Cache-Control: no-store\r\n"
-                          "Referrer-Policy: no-referrer\r\n",
-                          "%M", print_page);
-        } else {
-            mg_http_reply(c, 404, "", "Not found\n");
-        }
-
-    } else if (ev == MG_EV_WS_MSG) {
-        struct mg_ws_message *wm = (struct mg_ws_message *)ev_data;
-        web_host_process_message(data, c, wm->data.buf, wm->data.len);
-
-    } else if (ev == MG_EV_CLOSE) {
-        if (c == data->ws_conn) {
-            data->ws_conn = NULL;
-        }
-    }
+static void web_host_route_other(spore_req *req, spore_resp *resp, void *ud) {
+    if (!web_host_authorize((WebHostData *)ud, req, resp)) return;
+    spore_reply(resp, 404, "text/plain", "Not found\n", 10);
 }
 
 /* ======================= EditorHost Interface ============================== */
@@ -385,8 +368,12 @@ static void web_host_handler(struct mg_connection *c, int ev, void *ev_data) {
 static int web_host_read_event(EditorHost *host, EditorEvent *event, int timeout_ms) {
     WebHostData *data = (WebHostData *)host->data;
 
-    /* Poll mongoose for network events */
-    mg_mgr_poll(&data->mgr, timeout_ms > 0 ? timeout_ms : WEB_HOST_POLL_MS);
+    /* Serve network events */
+    if (spore_poll(data->server, timeout_ms > 0 ? timeout_ms : WEB_HOST_POLL_MS) != 0) {
+        fprintf(stderr, "Error: web server: %s\n", strerror(errno));
+        data->running = 0;
+        return 1;
+    }
 
     /* Check if WebSocket delivered an event */
     if (web_host_dequeue_event(data, event) == 0) {
@@ -405,7 +392,7 @@ static void web_host_render(EditorHost *host, EditorSession *session) {
     data->session = session;
 
     /* Send snapshot only when flagged (after event processed) */
-    if (data->needs_render && data->ws_conn) {
+    if (data->needs_render && data->ws) {
         web_host_send_snapshot(data);
         data->needs_render = 0;
     }
@@ -422,7 +409,7 @@ static void web_host_destroy(EditorHost *host) {
     WebHostData *data = (WebHostData *)host->data;
     if (data) {
         data->running = 0;
-        mg_mgr_free(&data->mgr);
+        spore_free(data->server); /* Calls web_host_on_close */
         psnd_mutex_destroy(&data->queue_mutex);
         free(data);
     }
@@ -431,7 +418,7 @@ static void web_host_destroy(EditorHost *host) {
 
 /* ======================= Public API ======================================== */
 
-EditorHost *editor_host_web_create(const char *bind_addr, int port) {
+EditorHost *editor_host_web_create(int port) {
     EditorHost *host = calloc(1, sizeof(EditorHost));
     if (!host) return NULL;
 
@@ -451,39 +438,36 @@ EditorHost *editor_host_web_create(const char *bind_addr, int port) {
     data->port = port > 0 ? port : WEB_HOST_DEFAULT_PORT;
     data->running = 1;
 
-    snprintf(data->bind_addr, sizeof(data->bind_addr), "%s",
-             (bind_addr && bind_addr[0]) ? bind_addr : WEB_HOST_DEFAULT_BIND);
-
-    /* Generate the per-session token before the listener starts accepting.
-     * mg_random_str() returns its own buffer and so reports nothing about
-     * entropy; mg_random() is the call that does, and it falls back to rand()
-     * when /dev/urandom cannot be read. Probe it first and refuse to start,
-     * rather than serving on a predictable token. */
-    if (!mg_random(data->token, sizeof(data->token))) {
-        fprintf(stderr, "Error: no secure RNG for the session token\n");
-        psnd_mutex_destroy(&data->queue_mutex);
-        free(data);
-        free(host);
-        return NULL;
+    if (web_host_make_token(data->token) != 0) {
+        fprintf(stderr, "Error: no secure random source for the session token\n");
+        goto fail;
     }
-    mg_random_str(data->token, sizeof(data->token));
 
-    /* Initialize mongoose */
-    mg_mgr_init(&data->mgr);
+    /* By default spore also accepts pages of other servers on localhost. */
+    snprintf(data->origin_ip, sizeof(data->origin_ip),
+             "http://127.0.0.1:%d", data->port);
+    snprintf(data->origin_name, sizeof(data->origin_name),
+             "http://localhost:%d", data->port);
+    data->origins[0] = data->origin_ip;
+    data->origins[1] = data->origin_name;
+    spore_config config = {
+        .port = (uint16_t)data->port,
+        .origins = data->origins,
+        .origins_only = 1,
+        .max_header = WEB_HOST_MAX_HEADER,
+    };
 
-    /* Build listen URL */
-    char url[96];
-    snprintf(url, sizeof(url), "http://%s:%d", data->bind_addr, data->port);
-
-    /* Start HTTP listener */
-    data->listener = mg_http_listen(&data->mgr, url, web_host_handler, data);
-    if (!data->listener) {
-        fprintf(stderr, "Error: Failed to bind to port %d\n", data->port);
-        mg_mgr_free(&data->mgr);
-        psnd_mutex_destroy(&data->queue_mutex);
-        free(data);
-        free(host);
-        return NULL;
+    data->server = spore_new(&config);
+    if (!data->server) {
+        fprintf(stderr, "Error: cannot listen on port %d: %s\n", data->port,
+                strerror(errno));
+        goto fail;
+    }
+    if (spore_route(data->server, "GET", "/ws", web_host_route_ws, data) != 0 ||
+        spore_route(data->server, "GET", "/", web_host_route_page, data) != 0 ||
+        spore_route(data->server, NULL, "*", web_host_route_other, data) != 0) {
+        fprintf(stderr, "Error: out of memory\n");
+        goto fail;
     }
 
     /* Set up host interface */
@@ -494,6 +478,13 @@ EditorHost *editor_host_web_create(const char *bind_addr, int port) {
     host->data = data;
 
     return host;
+
+fail:
+    spore_free(data->server);
+    psnd_mutex_destroy(&data->queue_mutex);
+    free(data);
+    free(host);
+    return NULL;
 }
 
 int editor_host_web_get_port(EditorHost *host) {
@@ -503,8 +494,7 @@ int editor_host_web_get_port(EditorHost *host) {
 }
 
 /* Hand `url` to the platform's default browser, without a shell: the URL
- * carries the session token and the bind address comes from the command line,
- * so nothing here is interpolated into a command string. Failure is silent
+ * carries the session token, and other users can read a command line. Failure is silent
  * beyond a note - the URL has already been printed for the user to open. */
 static void web_host_open_url(const char *url) {
 #ifdef _WIN32
@@ -544,12 +534,12 @@ static void web_host_open_url(const char *url) {
 #endif
 }
 
-int editor_host_web_run(const char *bind_addr, int port, int open_browser,
+int editor_host_web_run(int port, int open_browser,
                         const EditorConfig *config) {
     /* Register all languages before creating session */
     loki_lang_init();
 
-    EditorHost *host = editor_host_web_create(bind_addr, port);
+    EditorHost *host = editor_host_web_create(port);
     if (!host) {
         return 1;
     }
@@ -559,17 +549,10 @@ int editor_host_web_run(const char *bind_addr, int port, int open_browser,
     /* One URL for both the message and the browser: the token is only useful
      * to the client when it arrives with the address. */
     char url[160];
-    snprintf(url, sizeof(url), "http://%s:%d/?token=%s",
-             data->bind_addr, data->port, data->token);
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/?token=%s",
+             data->port, data->token);
 
     fprintf(stderr, "Web editor running at %s\n", url);
-    if (strcmp(data->bind_addr, "127.0.0.1") != 0 &&
-        strcmp(data->bind_addr, "localhost") != 0) {
-        fprintf(stderr,
-                "WARNING: bound to %s - reachable from the network. Anyone who\n"
-                "         obtains the token above can run code as you.\n",
-                data->bind_addr);
-    }
     fprintf(stderr, "Press Ctrl-C to stop\n");
     fflush(stderr);
 

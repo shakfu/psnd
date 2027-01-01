@@ -428,13 +428,18 @@ Run psnd as a web server and access the editor through a browser using xterm.js 
 ```bash
 psnd --web                           # Start web server on port 8080
 psnd --web --web-port 3000           # Use custom port
-psnd --web --web-host 0.0.0.0        # Expose to the network (opt-in)
 psnd --web --web-open                # Also open the URL in the default browser
 psnd --web song.alda                 # Open file in web editor
 psnd --web -sf gm.sf2 song.joy       # Web editor with soundfont
 ```
 
-Open the URL printed at startup, or pass `--web-open` to have psnd hand it to the default browser. It carries a random per-session token that every request requires, so `http://localhost:8080` without it is refused. The token may stay in the browser history; it is useless after psnd exits. The server binds `127.0.0.1` unless `--web-host` says otherwise.
+Open the URL printed at startup, or pass `--web-open` to have psnd hand it to the default browser. It carries a random per-session token that every request requires, so `http://localhost:8080` without it is refused. The token may stay in the browser history; it is useless after psnd exits. The server accepts connections only from the machine it runs on.
+
+From another machine, use an SSH tunnel. The two port numbers must match:
+
+```bash
+ssh -L 8080:127.0.0.1:8080 studio-host   # then open the printed URL locally
+```
 
 **Features:**
 
@@ -1651,7 +1656,7 @@ source/
     lang_dispatch.c # Language registry (commands, extensions, entry points)
     loki/           # Editor components (core, modal, syntax, lua, hosts)
       host.c           # Host abstraction + terminal host
-      host_web.c       # Web server host (mongoose + xterm.js)
+      host_web.c       # Web server host (spore + xterm.js)
       host_webview.cpp # Native webview host (WebKit/WebKitGTK)
     tracker/        # MIDI tracker/step sequencer
       tracker_model.c    # Data structures (song, pattern, track, cell)
@@ -1673,7 +1678,7 @@ source/
     <name>/tests/   # Per-language tests, auto-discovered by CMake
   plugins/          # Optional plugins (sqlite FTS5 full-text search)
   testing/          # Test framework and leak checker
-  thirdparty/       # External dependencies (lua, libremidi, TinySoundFont, mongoose, xterm.js)
+  thirdparty/       # External dependencies (lua, libremidi, TinySoundFont, spore, xterm.js)
 scripts/
   cmake/            # psnd_platform.cmake, psnd_languages.cmake
   new_lang.py       # Language scaffolding generator
@@ -1713,7 +1718,7 @@ See the `docs` folder for full technical documentation.
 
 - [miniaudio](https://github.com/mackron/miniaudio) - Audio playback and capture library written in C, in a single source file
 
-- [mongoose](https://github.com/cesanta/mongoose) - Embedded web server/networking library (optional, for web mode)
+- [spore](https://github.com/shakfu/spore) - Local-only HTTP/WebSocket server library (optional, for web mode)
 
 - [xterm.js](https://xtermjs.org/) - Terminal emulator for the browser (optional, for web mode)
 

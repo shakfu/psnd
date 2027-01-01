@@ -61,7 +61,7 @@ jobs:
       # configure (Release) -> build -> ctest -> smoke `psnd -V`. The secure
       # defaults (LUA_SANDBOX=ON, PSND_ENABLE_SHELL=OFF, web loopback) are the
       # ones exercised here, since build_release.py does not change them.
-      # `tsf` keeps this job short; `build-matrix` and `release` build the full
-      # packaged variant.
+      # `tsf-web` keeps this job short and runs the web host tests;
+      # `build-matrix` and `release` build the full packaged variant.
       - name: build + test
-        run: python3 scripts/build_release.py --variant tsf --target ${{ matrix.target }} --skip-package
+        run: python3 scripts/build_release.py --variant tsf-web --target ${{ matrix.target }} --skip-package

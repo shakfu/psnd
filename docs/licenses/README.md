@@ -18,5 +18,3 @@ Two dependencies are shipped without their license text:
   configure time, so nothing is vendored to copy. JUCE is AGPL-3.0 or
   commercial, which affects redistribution of the `minihost` variants.
 
-`TODO.md` records the unresolved mongoose GPL-2.0-only conflict, which blocks
-distribution of the web variants regardless of attribution.
