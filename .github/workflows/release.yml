@@ -38,7 +38,7 @@ jobs:
       # shipping a partial set.
       fail-fast: false
       matrix:
-        os: [macos-14, ubuntu-latest, windows-latest]
+        os: [macos-15, ubuntu-latest, windows-latest]
         # The "Build All Variants" variants, except `tsf-native`.
         variant:
           - tsf
@@ -50,7 +50,7 @@ jobs:
           - fluid-csound-web
         include:
           # os -> release target label (also used to name the archive)
-          - os: macos-14
+          - os: macos-15
             target: macos-arm64
           - os: ubuntu-latest
             target: linux-x86_64

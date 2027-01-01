@@ -80,6 +80,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 - **`midiInit` and `midiCleanup` broke `psnd mhs -o`**: `Midi.hs` imported C names that `midi_ffi.h` does not declare, so the generated C did not compile.
 
+- **`psnd mhs -o` did not link on Linux**: the MIDI libraries come before the program on the linker command line, and GNU `ld` skipped them. They are now linked whole.
+
+- **psnd builds with Visual Studio 2026**: MSVC 14.52 rejected `system_error2.hpp` in the vendored libremidi. This is [upstream's fix](https://github.com/celtera/libremidi/commit/1f62921ad06ea7cde180d3dd392d24e6b3e07627).
+
 - **Random functions failed in interpreted MHS programs**: `midiRandom`, `midiRandomRange` and `midiSeedRandom` had no entry in psnd's FFI table, and stopped with `FFI unknown`. A new test compares the table with the imports in `Midi.hs`.
 
 - **`-DBUILD_EXAMPLES=ON` links**: the MHS examples missed `libremidi` and `music_theory`. Their build also no longer writes `.mhscache` into the vendored tree.

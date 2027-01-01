@@ -1284,11 +1284,11 @@ int mhs_repl_main(int argc, char **argv) {
 
     /* Build argv for MHS. The count must cover every -optl pair pushed below:
        three static libraries, then seven pairs on macOS (three frameworks plus
-       -lc++) or four elsewhere. */
+       -lc++) or six elsewhere. */
 #ifdef __APPLE__
     #define LINK_EXTRA_ARGS 20
 #else
-    #define LINK_EXTRA_ARGS 14
+    #define LINK_EXTRA_ARGS 18
 #endif
 
 #ifdef MHS_USE_PKG
@@ -1352,10 +1352,20 @@ int mhs_repl_main(int argc, char **argv) {
         snprintf(lib_music_theory, sizeof(lib_music_theory), "%s/lib/libmusic_theory.a", temp_dir);
         snprintf(lib_libremidi, sizeof(lib_libremidi), "%s/lib/liblibremidi.a", temp_dir);
 
+        /* mhs puts these before the program's own code. GNU ld reads a library
+           once, in order, and would take nothing from the first two. */
+#ifndef __APPLE__
+        new_argv[j++] = "-optl";
+        new_argv[j++] = "-Wl,--whole-archive";
+#endif
         new_argv[j++] = "-optl";
         new_argv[j++] = lib_midi_ffi;
         new_argv[j++] = "-optl";
         new_argv[j++] = lib_music_theory;
+#ifndef __APPLE__
+        new_argv[j++] = "-optl";
+        new_argv[j++] = "-Wl,--no-whole-archive";
+#endif
         new_argv[j++] = "-optl";
         new_argv[j++] = lib_libremidi;
 
