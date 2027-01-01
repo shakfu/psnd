@@ -78,6 +78,6 @@ Loop).
 
 [alda-clj]: https://github.com/daveyarwood/alda-clj
 [alda-rb]: https://github.com/UlyssesZh/alda-rb
-[Alda.jl]: https://github.com/SalchiPapa/Alda.jl
+[Alda.jl]: https://github.com/Ismael-VC/Alda.jl
 [alda-python]: https://github.com/nvitucci/alda-python
 [write-your-own-alda-library]: implementing-an-alda-library.md
