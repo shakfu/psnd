@@ -28,6 +28,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ### Changed
 
+- **The web host requires the token on every request**: opening `http://localhost:8080` without `?token=` now returns 403 instead of a page that cannot connect. xterm.js is part of the page, because a browser cannot add the token to a separate script request.
+
 - **The default release archive has all release features**: `psnd-<version>-<target>` is now the FluidSynth + Csound + web build. The TinySoundFont build it used to hold is now `psnd-<version>-<target>-tsf`, and `-fluid-csound-web` is gone. `scripts/build_release.py` builds the full variant by default and resets cached options, so a reused build directory cannot change what is packaged.
 
 - **`MHS_EMBED_MODE=PKG` and `SRC` are disabled**: they make `psnd` ~11MB larger than the `_ZSTD` modes and start no faster. `-DMHS_ALLOW_UNCOMPRESSED=ON` re-enables them.
@@ -51,6 +53,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 - **`:e newfile` opens an empty buffer bound to the name** instead of failing.
 
 - **`EVENT_RESIZE.rows` is the text area for every host**: the terminal host now subtracts `STATUS_ROWS` itself, matching the web and webview hosts, which already sent text rows. The session previously gave terminal frontends two rows too many.
+
+### Removed
+
+- **`--web-root`, `source/web/` and the `/api/*` routes**: `--web-root` existed to serve the CodeMirror UI in `source/web/`, the only caller of `/api/{run,repl,save,load}`. That UI never sent the session token, so its scripts and requests got 403. The embedded xterm.js UI never used them. Scripts that called `/api/*` with a token have no replacement.
 
 ### Added
 

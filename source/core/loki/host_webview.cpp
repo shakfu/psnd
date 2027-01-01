@@ -24,7 +24,6 @@ extern "C" {
 #include "jsonrpc.h"
 #include "lang_bridge.h"
 #include "host_web_ui.h"
-#include "host_web_xterm.h"
 }
 
 #include <cstdio>
@@ -297,31 +296,6 @@ static void webview_host_pump(WebviewHostData *data) {
     }
 }
 
-/* ======================= Embedded HTML ===================================== */
-
-// set_html pages have no origin to fetch "/xterm.js" from, so inline the
-// files in place of the tags host_web_ui.h emits for the web host.
-static bool webview_host_inline(std::string &html, const std::string &tag,
-                                const std::string &body) {
-    size_t pos = html.find(tag);
-    if (pos == std::string::npos) return false;
-    html.replace(pos, tag.size(), body);
-    return true;
-}
-
-static bool webview_host_build_html(std::string &html) {
-    html = EMBEDDED_HTML;
-    return webview_host_inline(html,
-               "<link rel=\"stylesheet\" href=\"" XTERM_CSS_PATH "\">",
-               std::string("<style>") + XTERM_CSS + "</style>")
-        && webview_host_inline(html,
-               "<script src=\"" XTERM_JS_PATH "\"></script>",
-               std::string("<script>") + XTERM_JS + "</script>")
-        && webview_host_inline(html,
-               "<script src=\"" XTERM_FIT_JS_PATH "\"></script>",
-               std::string("<script>") + XTERM_FIT_JS + "</script>");
-}
-
 /* ======================= Public API ======================================== */
 
 extern "C" {
@@ -357,13 +331,7 @@ EditorHost *editor_host_webview_create(const char *title, int width, int height)
 
     // Load the embedded HTML UI
     std::string html;
-    if (!webview_host_build_html(html)) {
-        fprintf(stderr, "Error: embedded HTML is missing an xterm tag\n");
-        webview_destroy(data->webview);
-        delete data;
-        free(host);
-        return nullptr;
-    }
+    for (const char *part : EMBEDDED_HTML_PARTS) html += part;
     webview_set_html(data->webview, html.c_str());
 
     // Set up host interface

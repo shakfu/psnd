@@ -34,9 +34,9 @@
 
   - psnd is GPL-3.0. Mongoose (`source/thirdparty/mongoose-7.20/`) is **GPL-2.0-only or commercial** — GPL-2.0-only is incompatible with distributing a combined GPL-3.0 work.
 
-  - Affects the `web`, `tsf-web`, `fluid-web` and `fluid-csound-web` variants, which CI now builds and uploads as artifacts.
+  - Affects the `web`, `tsf-web`, `fluid-web` and `fluid-csound-web` variants, which CI now builds and uploads as artifacts. `fluid-csound-web` is the default release archive.
 
-  - Options: obtain a commercial mongoose license, relicense psnd to GPL-2.0-or-later, or replace mongoose with a permissively licensed HTTP/WS server for the web host.
+  - Plan: replace mongoose with [spore](https://github.com/shakfu/spore) (MIT), in one release for macOS, Linux and Windows. Blocked on spore's Windows port. `cli_web_host_tests` covers the behaviour to keep.
 
   - This is a legal question, not a technical one — get a definitive answer before publishing binaries of those variants.
 
@@ -252,13 +252,13 @@
 
 ## Low
 
-- [ ] **P3 (was P1) - Sandbox the web host file endpoints** (`loki/host_web.c:434-451`, `:484-491`, `:600-616`) #security-hardening
+- [ ] **P3 (was P1) - Sandbox the web host `load` command** (`web_host_process_message` in `loki/host_web.c`) #security-hardening
 
   - Demoted by the trust model above: this is only reachable by someone the user does not trust, which is out of scope. Auth plus the loopback bind is the accepted mitigation. **Promote back to P1 before any multi-client work.**
 
-  - `handle_api_save` / `handle_api_load` and the WebSocket `load` command `fopen` a caller-supplied `filename` verbatim - no traversal, absolute-path, or symlink check. With `/api/run` and `/api/repl` evaluating arbitrary language code this is a full host-compromise primitive.
+  - The WebSocket `load` command `fopen`s a caller-supplied `filename` verbatim - no traversal, absolute-path, or symlink check. Key events reach the same files through `:e` and `:w`, and can evaluate language code, so sandboxing `load` alone does not contain a client.
 
-  - Mitigated by default, not fixed: `/api/*` and `/ws` require a random per-session token (`web_host_token_ok`) and the listener binds `127.0.0.1`. It becomes remotely reachable under `--web-host ADDR`, which the token still gates.
+  - Mitigated by default, not fixed: every request requires a random per-session token (`web_host_token_ok`) and the listener binds `127.0.0.1`. It becomes remotely reachable under `--web-host ADDR`, which the token still gates.
 
   - Fix: resolve against a configured root, reject `..`, absolute paths, and symlinks escaping it. Do this before the multi-client work below.
 
@@ -282,13 +282,13 @@
 
     - Binds `127.0.0.1` by default; `--web-host ADDR` is an explicit opt-in
 
-    - Random per-session token required on `/ws` and the `/api` endpoints
+    - Random per-session token required on every request
 
     - Cross-origin WebSocket handshakes rejected (`Origin` check)
 
     - `LUA_SANDBOX` defaults ON, and warns if turned off with `BUILD_WEB_HOST=ON`
 
-  - [ ] Path sandbox for `/api/save`, `/api/load`, and the WebSocket `load` command
+  - [ ] Path sandbox for the WebSocket `load` command
 
     - Blocks network exposure regardless of auth; tracked as P3 above
 

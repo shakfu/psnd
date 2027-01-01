@@ -434,17 +434,13 @@ psnd --web song.alda                 # Open file in web editor
 psnd --web -sf gm.sf2 song.joy       # Web editor with soundfont
 ```
 
-Open the URL printed at startup, or pass `--web-open` to have psnd hand it to the default browser. It carries a random per-session token that the WebSocket and `/api` endpoints require, so `http://localhost:8080` without it loads the page but cannot connect. The server binds `127.0.0.1` unless `--web-host` says otherwise.
+Open the URL printed at startup, or pass `--web-open` to have psnd hand it to the default browser. It carries a random per-session token that every request requires, so `http://localhost:8080` without it is refused. The token may stay in the browser history; it is useless after psnd exits. The server binds `127.0.0.1` unless `--web-host` says otherwise.
 
 **Features:**
 
 - Full terminal emulation via xterm.js
 
 - Mouse click-to-position support
-
-- Language switching with `:alda`, `:joy`, `:langs` commands
-
-- First-line directives (`#alda`, `#joy`) for automatic language detection
 
 - All editor keybindings work as in terminal mode
 
@@ -1630,8 +1626,6 @@ The `.psnd/scales/` directory includes example scales:
 
 - Mouse click-to-position support in web mode
 
-- Language switching commands in web REPL
-
 **Planned:**
 
 - Multi-client support for web mode (currently single connection)
@@ -1680,7 +1674,6 @@ source/
   plugins/          # Optional plugins (sqlite FTS5 full-text search)
   testing/          # Test framework and leak checker
   thirdparty/       # External dependencies (lua, libremidi, TinySoundFont, mongoose, xterm.js)
-  web/              # Browser UI assets
 scripts/
   cmake/            # psnd_platform.cmake, psnd_languages.cmake
   new_lang.py       # Language scaffolding generator

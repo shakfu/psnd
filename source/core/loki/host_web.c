@@ -3,18 +3,15 @@
  * Provides HTTP/WebSocket server for browser-based editing.
  * Uses mongoose library for networking.
  *
- * REST API:
- *   POST /api/run   - Execute code {code, lang}
- *   POST /api/repl  - REPL command {command, lang}
- *   POST /api/save  - Save file {filename, content}
- *   POST /api/load  - Load file {filename}
- *
- * WebSocket API:
+ * WebSocket API (/ws):
+ *   {"cmd": "event", "type": "key" | "mouse", ...}
+ *   {"cmd": "resize", "rows": N, "cols": N}
+ *   {"cmd": "snapshot"}
  *   {"cmd": "load", "filename": "..."}
- *   {"cmd": "save", "filename": "...", "content": "..."}
+ *   {"cmd": "quit"}
  *
- * xterm.js is served from host_web_xterm.h, generated at configure time from
- * source/thirdparty/xterm-* by scripts/cmake/psnd_xterm.cmake.
+ * Every request needs the session token. The page includes xterm.js, so / and
+ * /ws are the only routes.
  */
 
 #ifdef LOKI_WEB_HOST
@@ -43,8 +40,6 @@
 #include <sys/wait.h>
 #endif
 
-#include "host_web_xterm.h"
-
 /* Shared embedded HTML UI (also used by host_webview.cpp) */
 #include "host_web_ui.h"
 
@@ -53,16 +48,14 @@
 #define WEB_HOST_QUEUE_SIZE 256
 #define WEB_HOST_DEFAULT_PORT 8080
 #define WEB_HOST_POLL_MS 50
-#define MAX_POST_SIZE (1024 * 1024)  /* 1MB max POST body */
 
 /* Default bind address. Loopback only: the editor exposes file access and code
  * evaluation, so it must not be reachable from the network unless the user
  * explicitly opts in with --web-host. */
 #define WEB_HOST_DEFAULT_BIND "127.0.0.1"
 
-/* Session token: 32 random alphanumeric chars + NUL. Required on /ws and
- * the /api endpoints to stop other local users and cross-site requests from driving the
- * editor. */
+/* Session token: 32 random alphanumeric chars + NUL. Required on
+ * every request to stop other local users and cross-site requests from driving the editor. */
 #define WEB_HOST_TOKEN_LEN 33
 
 /* ======================= Web Host Data ===================================== */
@@ -80,7 +73,6 @@ typedef struct {
     psnd_mutex_t queue_mutex;
 
     /* Configuration */
-    char *web_root;                 /* Static file directory (owned, may be NULL) */
     char bind_addr[64];             /* Bind address (default 127.0.0.1) */
     int port;                       /* Listening port */
     int running;                    /* Continue running flag */
@@ -90,9 +82,6 @@ typedef struct {
 
     /* Render state */
     int needs_render;               /* Flag to push update to client */
-
-    /* REPL state */
-    char current_lang[32];          /* Current language for REPL (e.g., "alda", "joy") */
 } WebHostData;
 
 /* ======================= Event Queue ======================================= */
@@ -126,431 +115,6 @@ static int web_host_dequeue_event(WebHostData *data, EditorEvent *event) {
 
     psnd_mutex_unlock(&data->queue_mutex);
     return 0;
-}
-
-/* ======================= Response Helpers ================================== */
-
-static void send_json_response(struct mg_connection *c, int status, const char *json) {
-    mg_http_reply(c, status, "Content-Type: application/json\r\n", "%s", json);
-}
-
-static void send_json_ok(struct mg_connection *c, const char *extra) {
-    if (extra) {
-        mg_http_reply(c, 200, "Content-Type: application/json\r\n",
-                     "{\"ok\":true,%s}", extra);
-    } else {
-        mg_http_reply(c, 200, "Content-Type: application/json\r\n",
-                     "{\"ok\":true}");
-    }
-}
-
-static void send_json_error(struct mg_connection *c, int status, const char *error) {
-    JsonBuilder jb;
-    json_builder_init(&jb);
-    json_object_start(&jb);
-    json_kv_bool(&jb, "ok", 0);
-    json_kv_string(&jb, "error", error);
-    json_object_end(&jb);
-    send_json_response(c, status, json_builder_get(&jb));
-    json_builder_free(&jb);
-}
-
-/* ======================= REST API Handlers ================================= */
-
-/* POST /api/run - Execute code */
-static void handle_api_run(struct mg_connection *c, struct mg_http_message *hm, WebHostData *data) {
-    if (!data->session) {
-        send_json_error(c, 503, "Session not ready");
-        return;
-    }
-
-    /* Parse request body */
-    char *body = malloc(hm->body.len + 1);
-    if (!body) {
-        send_json_error(c, 500, "Memory allocation failed");
-        return;
-    }
-    memcpy(body, hm->body.buf, hm->body.len);
-    body[hm->body.len] = '\0';
-
-    JsonValue req = json_parse(body);
-    free(body);
-
-    if (req.type == JSON_ERROR) {
-        send_json_error(c, 400, "Invalid JSON");
-        return;
-    }
-
-    const char *code = json_object_get_string(&req, "code");
-    const char *lang = json_object_get_string(&req, "lang");
-
-    if (!code) {
-        json_value_free(&req);
-        send_json_error(c, 400, "Missing 'code' parameter");
-        return;
-    }
-
-    /* Check for first-line language directive: #alda, #joy, etc. */
-    const char *code_start = code;
-    char detected_lang[32] = {0};
-    if (code[0] == '#') {
-        /* Extract language name from first line */
-        const char *end = code + 1;
-        while (*end && *end != '\n' && *end != '\r' && *end != ' ' && (end - code) < 31) {
-            end++;
-        }
-        size_t len = end - (code + 1);
-        if (len > 0 && len < sizeof(detected_lang)) {
-            memcpy(detected_lang, code + 1, len);
-            detected_lang[len] = '\0';
-            /* Skip to next line for actual code */
-            while (*end && (*end == ' ' || *end == '\t')) end++;
-            if (*end == '\n') end++;
-            else if (*end == '\r') { end++; if (*end == '\n') end++; }
-            code_start = end;
-        }
-    }
-
-    /* Get filename from session for language detection */
-    const char *filename = editor_session_get_filename(data->session);
-
-    /* Try to find language: explicit param > first-line directive > file extension > default */
-    const LokiLangOps *ops = NULL;
-    if (lang && *lang) {
-        ops = loki_lang_by_name(lang);
-    }
-    if (!ops && detected_lang[0]) {
-        ops = loki_lang_by_name(detected_lang);
-    }
-    if (!ops && filename) {
-        ops = loki_lang_for_file(filename);
-    }
-    /* Fall back to first available language */
-    if (!ops) {
-        int lang_count = 0;
-        const LokiLangOps **langs = loki_lang_all(&lang_count);
-        if (lang_count > 0) {
-            ops = langs[0];
-        }
-    }
-
-    /* Get editor context for language evaluation */
-    editor_ctx_t *ctx = editor_session_get_ctx(data->session);
-
-    int result = -1;
-    const char *error = NULL;
-
-    if (ops && ops->eval && ctx) {
-        /* Initialize language if needed */
-        if (ops->init && (!ops->is_initialized || !ops->is_initialized(ctx))) {
-            ops->init(ctx);
-        }
-        result = ops->eval(ctx, code_start);  /* Use code_start to skip directive */
-        if (result != 0 && ops->get_error) {
-            error = ops->get_error(ctx);
-        }
-    } else {
-        error = "No language available for this file type";
-    }
-
-    json_value_free(&req);
-
-    if (result == 0) {
-        send_json_ok(c, "\"output\":\"\"");
-    } else {
-        send_json_error(c, 200, error ? error : "Execution failed");
-    }
-}
-
-/* POST /api/repl - REPL command */
-static void handle_api_repl(struct mg_connection *c, struct mg_http_message *hm, WebHostData *data) {
-    if (!data->session) {
-        send_json_error(c, 503, "Session not ready");
-        return;
-    }
-
-    /* Parse request body */
-    char *body = malloc(hm->body.len + 1);
-    if (!body) {
-        send_json_error(c, 500, "Memory allocation failed");
-        return;
-    }
-    memcpy(body, hm->body.buf, hm->body.len);
-    body[hm->body.len] = '\0';
-
-    JsonValue req = json_parse(body);
-    free(body);
-
-    if (req.type == JSON_ERROR) {
-        send_json_error(c, 400, "Invalid JSON");
-        return;
-    }
-
-    const char *command = json_object_get_string(&req, "command");
-    const char *lang = json_object_get_string(&req, "lang");
-
-    if (!command) {
-        json_value_free(&req);
-        send_json_error(c, 400, "Missing 'command' parameter");
-        return;
-    }
-
-    /* Handle ex-commands (starting with :) */
-    if (command[0] == ':') {
-        const char *cmd = command + 1;  /* Skip the colon */
-
-        /* :help - show available commands */
-        if (strcmp(cmd, "help") == 0) {
-            int lang_count = 0;
-            const LokiLangOps **langs = loki_lang_all(&lang_count);
-
-            /* Build help message with available languages */
-            char help[512];
-            int offset = snprintf(help, sizeof(help),
-                "Commands:\\n"
-                "  :help     - Show this help\\n"
-                "  :lang     - Show current language\\n"
-                "  :langs    - List available languages\\n"
-                "  :<name>   - Switch to language (");
-
-            for (int i = 0; i < lang_count && offset < (int)sizeof(help) - 20; i++) {
-                offset += snprintf(help + offset, sizeof(help) - offset,
-                    "%s%s", i > 0 ? ", " : "", langs[i]->name);
-            }
-            snprintf(help + offset, sizeof(help) - offset, ")");
-
-            json_value_free(&req);
-            /* Escape for JSON */
-            char response[600];
-            snprintf(response, sizeof(response), "\"output\":\"%s\"", help);
-            send_json_ok(c, response);
-            return;
-        }
-
-        /* :lang - show current language */
-        if (strcmp(cmd, "lang") == 0) {
-            char response[128];
-            snprintf(response, sizeof(response), "\"output\":\"Current language: %s\"",
-                data->current_lang[0] ? data->current_lang : "alda (default)");
-            json_value_free(&req);
-            send_json_ok(c, response);
-            return;
-        }
-
-        /* :langs - list available languages */
-        if (strcmp(cmd, "langs") == 0) {
-            int lang_count = 0;
-            const LokiLangOps **langs = loki_lang_all(&lang_count);
-
-            char list[256] = "Available languages: ";
-            int offset = strlen(list);
-            for (int i = 0; i < lang_count && offset < (int)sizeof(list) - 20; i++) {
-                offset += snprintf(list + offset, sizeof(list) - offset,
-                    "%s%s", i > 0 ? ", " : "", langs[i]->name);
-            }
-
-            char response[300];
-            snprintf(response, sizeof(response), "\"output\":\"%s\"", list);
-            json_value_free(&req);
-            send_json_ok(c, response);
-            return;
-        }
-
-        /* Try to match a language name (e.g., :alda, :joy) */
-        const LokiLangOps *lang_ops = loki_lang_by_name(cmd);
-        if (lang_ops) {
-            strncpy(data->current_lang, cmd, sizeof(data->current_lang) - 1);
-            data->current_lang[sizeof(data->current_lang) - 1] = '\0';
-
-            char response[128];
-            snprintf(response, sizeof(response), "\"output\":\"Switched to %s\"", cmd);
-            json_value_free(&req);
-            send_json_ok(c, response);
-            return;
-        }
-
-        /* Unknown command */
-        json_value_free(&req);
-        send_json_error(c, 200, "Unknown command. Type :help for available commands.");
-        return;
-    }
-
-    /* Get filename from session for language detection */
-    const char *filename = editor_session_get_filename(data->session);
-
-    /* Determine language: explicit param > stored REPL lang > file extension > default */
-    const LokiLangOps *ops = NULL;
-    if (lang && *lang) {
-        ops = loki_lang_by_name(lang);
-    }
-    if (!ops && data->current_lang[0]) {
-        ops = loki_lang_by_name(data->current_lang);
-    }
-    if (!ops && filename) {
-        ops = loki_lang_for_file(filename);
-    }
-    /* Fall back to first available language (usually alda) */
-    if (!ops) {
-        int lang_count = 0;
-        const LokiLangOps **langs = loki_lang_all(&lang_count);
-        if (lang_count > 0) {
-            ops = langs[0];
-        }
-    }
-
-    /* Get editor context for language evaluation */
-    editor_ctx_t *ctx = editor_session_get_ctx(data->session);
-
-    int result = -1;
-    const char *error = NULL;
-
-    if (ops && ops->eval && ctx) {
-        if (ops->init && (!ops->is_initialized || !ops->is_initialized(ctx))) {
-            ops->init(ctx);
-        }
-        result = ops->eval(ctx, command);
-        if (result != 0 && ops->get_error) {
-            error = ops->get_error(ctx);
-        }
-    } else {
-        error = "No language available";
-    }
-
-    json_value_free(&req);
-
-    if (result == 0) {
-        send_json_ok(c, "\"output\":\"\"");
-    } else {
-        send_json_error(c, 200, error ? error : "Command failed");
-    }
-}
-
-/* POST /api/save - Save file */
-static void handle_api_save(struct mg_connection *c, struct mg_http_message *hm, WebHostData *data) {
-    (void)data; /* May be used later for session access */
-
-    /* Parse request body */
-    char *body = malloc(hm->body.len + 1);
-    if (!body) {
-        send_json_error(c, 500, "Memory allocation failed");
-        return;
-    }
-    memcpy(body, hm->body.buf, hm->body.len);
-    body[hm->body.len] = '\0';
-
-    JsonValue req = json_parse(body);
-    free(body);
-
-    if (req.type == JSON_ERROR) {
-        send_json_error(c, 400, "Invalid JSON");
-        return;
-    }
-
-    const char *filename = json_object_get_string(&req, "filename");
-    const char *content = json_object_get_string(&req, "content");
-
-    if (!filename || !content) {
-        json_value_free(&req);
-        send_json_error(c, 400, "Missing 'filename' or 'content' parameter");
-        return;
-    }
-
-    /* Write file */
-    FILE *f = fopen(filename, "w");
-    if (!f) {
-        json_value_free(&req);
-        send_json_error(c, 500, "Failed to open file for writing");
-        return;
-    }
-
-    size_t written = fwrite(content, 1, strlen(content), f);
-    fclose(f);
-
-    json_value_free(&req);
-
-    if (written > 0) {
-        send_json_ok(c, NULL);
-    } else {
-        send_json_error(c, 500, "Failed to write file");
-    }
-}
-
-/* POST /api/load - Load file */
-static void handle_api_load(struct mg_connection *c, struct mg_http_message *hm, WebHostData *data) {
-    (void)data;
-
-    /* Parse request body */
-    char *body = malloc(hm->body.len + 1);
-    if (!body) {
-        send_json_error(c, 500, "Memory allocation failed");
-        return;
-    }
-    memcpy(body, hm->body.buf, hm->body.len);
-    body[hm->body.len] = '\0';
-
-    JsonValue req = json_parse(body);
-    free(body);
-
-    if (req.type == JSON_ERROR) {
-        send_json_error(c, 400, "Invalid JSON");
-        return;
-    }
-
-    const char *filename = json_object_get_string(&req, "filename");
-    if (!filename) {
-        json_value_free(&req);
-        send_json_error(c, 400, "Missing 'filename' parameter");
-        return;
-    }
-
-    /* Read file */
-    FILE *f = fopen(filename, "r");
-    if (!f) {
-        json_value_free(&req);
-        send_json_error(c, 404, "File not found");
-        return;
-    }
-
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    /* ftell returns -1 on a non-seekable stream (fifo, /proc, device). Without
-     * this check malloc() would undersize the buffer and the fread() below would
-     * read until EOF into it. */
-    if (size < 0) {
-        fclose(f);
-        json_value_free(&req);
-        send_json_error(c, 400, "Not a regular file");
-        return;
-    }
-
-    char *content = malloc((size_t)size + 1);
-    if (!content) {
-        fclose(f);
-        json_value_free(&req);
-        send_json_error(c, 500, "Memory allocation failed");
-        return;
-    }
-
-    size_t read = fread(content, 1, (size_t)size, f);
-    content[read] = '\0';
-    fclose(f);
-
-    /* Build response */
-    JsonBuilder jb;
-    json_builder_init(&jb);
-    json_object_start(&jb);
-    json_kv_bool(&jb, "ok", 1);
-    json_kv_string(&jb, "filename", filename);
-    json_kv_string(&jb, "content", content);
-    json_object_end(&jb);
-
-    send_json_response(c, 200, json_builder_get(&jb));
-
-    json_builder_free(&jb);
-    free(content);
-    json_value_free(&req);
 }
 
 /* ======================= WebSocket Message Processing ====================== */
@@ -632,8 +196,8 @@ static void web_host_process_message(WebHostData *data, struct mg_connection *c,
                 long size = ftell(f);
                 fseek(f, 0, SEEK_SET);
 
-                /* See handle_api_load: a negative ftell would undersize the
-                 * buffer and let fread overrun it. */
+                /* ftell returns -1 on a non-seekable stream (fifo, device),
+                 * which would undersize the buffer and let fread overrun it. */
                 char *content = size < 0 ? NULL : malloc((size_t)size + 1);
                 if (content) {
                     size_t read = fread(content, 1, (size_t)size, f);
@@ -753,8 +317,19 @@ static int web_host_origin_ok(struct mg_http_message *hm) {
 }
 
 static void send_forbidden(struct mg_connection *c) {
-    mg_http_reply(c, 403, "Content-Type: application/json\r\n",
-                  "{\"error\":\"forbidden\"}");
+    mg_http_reply(c, 403, "Content-Type: text/plain\r\n",
+                  "Forbidden. Open the full URL that psnd printed, "
+                  "including ?token=...\n");
+}
+
+/* mg_http_reply "%M" printer for the embedded page. */
+static size_t print_page(void (*out)(char, void *), void *arg, va_list *ap) {
+    size_t n = 0;
+    (void)ap;
+    for (size_t i = 0; i < EMBEDDED_HTML_PART_COUNT; i++) {
+        n += mg_xprintf(out, arg, "%s", EMBEDDED_HTML_PARTS[i]);
+    }
+    return n;
 }
 
 /* ======================= Mongoose Event Handler ============================ */
@@ -765,10 +340,15 @@ static void web_host_handler(struct mg_connection *c, int ev, void *ev_data) {
     if (ev == MG_EV_HTTP_MSG) {
         struct mg_http_message *hm = (struct mg_http_message *)ev_data;
 
-        /* WebSocket upgrade. Requires both a same-origin handshake and the
-         * session token: this connection can drive the whole editor. */
+        if (!web_host_token_ok(data, hm)) {
+            send_forbidden(c);
+            return;
+        }
+
+        /* This connection can drive the whole editor, so it must also be
+         * same-origin. */
         if (mg_match(hm->uri, mg_str("/ws"), NULL)) {
-            if (!web_host_origin_ok(hm) || !web_host_token_ok(data, hm)) {
+            if (!web_host_origin_ok(hm)) {
                 send_forbidden(c);
                 return;
             }
@@ -778,72 +358,13 @@ static void web_host_handler(struct mg_connection *c, int ev, void *ev_data) {
             return;
         }
 
-        /* Everything under /api/ evaluates code or touches the filesystem, so
-         * it is token-gated too. */
-        if (mg_match(hm->uri, mg_str("/api/#"), NULL) &&
-            !web_host_token_ok(data, hm)) {
-            send_forbidden(c);
-            return;
-        }
-
-        /* REST API endpoints */
-        if (mg_match(hm->uri, mg_str("/api/run"), NULL) &&
-            mg_strcmp(hm->method, mg_str("POST")) == 0) {
-            handle_api_run(c, hm, data);
-            return;
-        }
-
-        if (mg_match(hm->uri, mg_str("/api/repl"), NULL) &&
-            mg_strcmp(hm->method, mg_str("POST")) == 0) {
-            handle_api_repl(c, hm, data);
-            return;
-        }
-
-        if (mg_match(hm->uri, mg_str("/api/save"), NULL) &&
-            mg_strcmp(hm->method, mg_str("POST")) == 0) {
-            handle_api_save(c, hm, data);
-            return;
-        }
-
-        if (mg_match(hm->uri, mg_str("/api/load"), NULL) &&
-            mg_strcmp(hm->method, mg_str("POST")) == 0) {
-            handle_api_load(c, hm, data);
-            return;
-        }
-
-        /* Serve embedded xterm.js files */
-        if (mg_match(hm->uri, mg_str("/xterm.css"), NULL)) {
-            mg_http_reply(c, 200, "Content-Type: text/css\r\nCache-Control: max-age=86400\r\n",
-                         "%s", XTERM_CSS);
-            return;
-        }
-        if (mg_match(hm->uri, mg_str("/xterm.js"), NULL)) {
-            mg_http_reply(c, 200, "Content-Type: application/javascript\r\nCache-Control: max-age=86400\r\n",
-                         "%s", XTERM_JS);
-            return;
-        }
-        if (mg_match(hm->uri, mg_str("/xterm-fit.js"), NULL)) {
-            mg_http_reply(c, 200, "Content-Type: application/javascript\r\nCache-Control: max-age=86400\r\n",
-                         "%s", XTERM_FIT_JS);
-            return;
-        }
-
-        /* Serve static files from web_root. Token-gated: web_root is an
-         * arbitrary user-chosen directory. */
-        if (data->web_root && !web_host_token_ok(data, hm)) {
-            send_forbidden(c);
-            return;
-        }
-        if (data->web_root) {
-            struct mg_http_serve_opts opts = {
-                .root_dir = data->web_root,
-                .ssi_pattern = NULL
-            };
-            mg_http_serve_dir(c, hm, &opts);
-        } else if (mg_match(hm->uri, mg_str("/"), NULL)) {
-            /* Serve embedded HTML for root path if no web_root */
-            mg_http_reply(c, 200, "Content-Type: text/html\r\n",
-                         "%s", EMBEDDED_HTML);
+        if (mg_match(hm->uri, mg_str("/"), NULL)) {
+            /* The URL carries the token: keep it out of caches and Referer. */
+            mg_http_reply(c, 200,
+                          "Content-Type: text/html\r\n"
+                          "Cache-Control: no-store\r\n"
+                          "Referrer-Policy: no-referrer\r\n",
+                          "%M", print_page);
         } else {
             mg_http_reply(c, 404, "", "Not found\n");
         }
@@ -903,7 +424,6 @@ static void web_host_destroy(EditorHost *host) {
         data->running = 0;
         mg_mgr_free(&data->mgr);
         psnd_mutex_destroy(&data->queue_mutex);
-        free(data->web_root);
         free(data);
     }
     free(host);
@@ -911,8 +431,7 @@ static void web_host_destroy(EditorHost *host) {
 
 /* ======================= Public API ======================================== */
 
-EditorHost *editor_host_web_create(const char *bind_addr, int port,
-                                   const char *web_root) {
+EditorHost *editor_host_web_create(const char *bind_addr, int port) {
     EditorHost *host = calloc(1, sizeof(EditorHost));
     if (!host) return NULL;
 
@@ -949,16 +468,6 @@ EditorHost *editor_host_web_create(const char *bind_addr, int port,
     }
     mg_random_str(data->token, sizeof(data->token));
 
-    if (web_root) {
-        data->web_root = strdup(web_root);
-        if (!data->web_root) {
-            psnd_mutex_destroy(&data->queue_mutex);
-            free(data);
-            free(host);
-            return NULL;
-        }
-    }
-
     /* Initialize mongoose */
     mg_mgr_init(&data->mgr);
 
@@ -972,7 +481,6 @@ EditorHost *editor_host_web_create(const char *bind_addr, int port,
         fprintf(stderr, "Error: Failed to bind to port %d\n", data->port);
         mg_mgr_free(&data->mgr);
         psnd_mutex_destroy(&data->queue_mutex);
-        free(data->web_root);
         free(data);
         free(host);
         return NULL;
@@ -1036,12 +544,12 @@ static void web_host_open_url(const char *url) {
 #endif
 }
 
-int editor_host_web_run(const char *bind_addr, int port, const char *web_root,
-                        int open_browser, const EditorConfig *config) {
+int editor_host_web_run(const char *bind_addr, int port, int open_browser,
+                        const EditorConfig *config) {
     /* Register all languages before creating session */
     loki_lang_init();
 
-    EditorHost *host = editor_host_web_create(bind_addr, port, web_root);
+    EditorHost *host = editor_host_web_create(bind_addr, port);
     if (!host) {
         return 1;
     }
@@ -1061,9 +569,6 @@ int editor_host_web_run(const char *bind_addr, int port, const char *web_root,
                 "WARNING: bound to %s - reachable from the network. Anyone who\n"
                 "         obtains the token above can run code as you.\n",
                 data->bind_addr);
-    }
-    if (data->web_root) {
-        fprintf(stderr, "Serving static files from: %s\n", data->web_root);
     }
     fprintf(stderr, "Press Ctrl-C to stop\n");
     fflush(stderr);

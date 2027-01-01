@@ -12,21 +12,21 @@
 #ifndef LOKI_HOST_WEB_UI_H
 #define LOKI_HOST_WEB_UI_H
 
-/* xterm.js paths, served by host_web.c from host_web_xterm.h. host_webview.cpp
- * inlines the same files in place of these tags. */
-#define XTERM_CSS_PATH "/xterm.css"
-#define XTERM_JS_PATH "/xterm.js"
-#define XTERM_FIT_JS_PATH "/xterm-fit.js"
+#include "host_web_xterm.h"
 
-/* Complete embedded xterm.js-based UI - no external files needed */
-static const char *EMBEDDED_HTML =
+/* The page, in parts to send in order. xterm.js is inline because a browser
+ * cannot add the session token to a request for a separate file. Parts, not one
+ * string: MSVC limits the length of a string literal. */
+static const char *const EMBEDDED_HTML_PARTS[] = {
 "<!DOCTYPE html>\n"
 "<html>\n"
 "<head>\n"
 "  <meta charset=\"utf-8\">\n"
 "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
 "  <title>psnd editor</title>\n"
-"  <link rel=\"stylesheet\" href=\"" XTERM_CSS_PATH "\">\n"
+"  <style>",
+XTERM_CSS,
+"</style>\n"
 "  <style>\n"
 "    * { box-sizing: border-box; margin: 0; padding: 0; }\n"
 "    html, body { height: 100%; background: #1e1e1e; overflow: hidden; }\n"
@@ -75,8 +75,12 @@ static const char *EMBEDDED_HTML =
 "      <span id=\"position\"></span>\n"
 "    </footer>\n"
 "  </div>\n"
-"  <script src=\"" XTERM_JS_PATH "\"></script>\n"
-"  <script src=\"" XTERM_FIT_JS_PATH "\"></script>\n"
+"  <script>",
+XTERM_JS,
+"</script>\n"
+"  <script>",
+XTERM_FIT_JS,
+"</script>\n"
 "  <script>\n"
 "(function() {\n"
 "  var statusEl = document.getElementById('status');\n"
@@ -290,6 +294,9 @@ static const char *EMBEDDED_HTML =
 "})();\n"
 "  </script>\n"
 "</body>\n"
-"</html>\n";
+"</html>\n"
+};
+#define EMBEDDED_HTML_PART_COUNT \
+    (sizeof(EMBEDDED_HTML_PARTS) / sizeof(EMBEDDED_HTML_PARTS[0]))
 
 #endif /* LOKI_HOST_WEB_UI_H */
