@@ -15,6 +15,7 @@ BUILD_DIR ?= build
 ASAN_BUILD_DIR ?= build-asan
 CMAKE ?= cmake
 
+# Development build, a subset. The packaged release has the features of `make full`.
 all: build
 
 # ============================================================================

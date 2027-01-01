@@ -30,16 +30,6 @@
 
   Bounded per engine instance, so it does not grow during a session, but it does leak on every engine create/destroy cycle and shows up under ASan.
 
-- [ ] **Resolve the mongoose license conflict before distributing web builds** #licensing-third-party-attribution
-
-  - psnd is GPL-3.0. Mongoose (`source/thirdparty/mongoose-7.20/`) is **GPL-2.0-only or commercial** — GPL-2.0-only is incompatible with distributing a combined GPL-3.0 work.
-
-  - Affects the `web`, `tsf-web`, `fluid-web` and `fluid-csound-web` variants, which CI now builds and uploads as artifacts.
-
-  - Options: obtain a commercial mongoose license, relicense psnd to GPL-2.0-or-later, or replace mongoose with a permissively licensed HTTP/WS server for the web host.
-
-  - This is a legal question, not a technical one — get a definitive answer before publishing binaries of those variants.
-
 - [ ] Add the two missing third-party license texts #licensing-third-party-attribution
 
   - `docs/licenses/` now carries a text per vendored dependency and `scripts/build_release.py` copies it into every archive.
@@ -130,7 +120,7 @@
 
   - `host.h` already defines the `EditorHost` / `EditorSession` layer these need, so a queue-backed test host is the natural harness. Nothing exercises it today.
 
-  - `host_web.c` is the only network-facing file in the project and now carries access-control logic that should not regress silently: cover token accept/reject, cross-origin rejection, and the loopback-by-default bind.
+  - `host_web.c` is covered by `cli_web_host_tests`: token, origin and host checks, the page, and typing into the editor.
 
 - [ ] Smaller uncovered modules: `export.c`, `live_loop.c`, `cli.c`, `lang_toml.c`, `repl_helpers.c`, `repl_launcher.c`, `repl_line_editor.c`, `terminal_win.c` #code-coverage
 
@@ -252,13 +242,13 @@
 
 ## Low
 
-- [ ] **P3 (was P1) - Sandbox the web host file endpoints** (`loki/host_web.c:434-451`, `:484-491`, `:600-616`) #security-hardening
+- [ ] **P3 (was P1) - Sandbox the web host `load` command** (`web_host_process_message` in `loki/host_web.c`) #security-hardening
 
   - Demoted by the trust model above: this is only reachable by someone the user does not trust, which is out of scope. Auth plus the loopback bind is the accepted mitigation. **Promote back to P1 before any multi-client work.**
 
-  - `handle_api_save` / `handle_api_load` and the WebSocket `load` command `fopen` a caller-supplied `filename` verbatim - no traversal, absolute-path, or symlink check. With `/api/run` and `/api/repl` evaluating arbitrary language code this is a full host-compromise primitive.
+  - The WebSocket `load` command `fopen`s a caller-supplied `filename` verbatim - no traversal, absolute-path, or symlink check. Key events reach the same files through `:e` and `:w`, and can evaluate language code, so sandboxing `load` alone does not contain a client.
 
-  - Mitigated by default, not fixed: `/api/*` and `/ws` require a random per-session token (`web_host_token_ok`) and the listener binds `127.0.0.1`. It becomes remotely reachable under `--web-host ADDR`, which the token still gates.
+  - Mitigated by default, not fixed: `/ws` requires a random per-session token (`web_host_authorize`), and spore accepts only clients on this machine.
 
   - Fix: resolve against a configured root, reject `..`, absolute paths, and symlinks escaping it. Do this before the multi-client work below.
 
@@ -280,21 +270,21 @@
 
   - [x] ~~Authentication (required before exposing to network)~~ **DONE**
 
-    - Binds `127.0.0.1` by default; `--web-host ADDR` is an explicit opt-in
+    - Reachable only from this machine; other machines need an SSH tunnel
 
-    - Random per-session token required on `/ws` and the `/api` endpoints
+    - Random per-session token required on `/ws`
 
-    - Cross-origin WebSocket handshakes rejected (`Origin` check)
+    - Cross-origin requests rejected (`Origin` and `Host` checks)
 
     - `LUA_SANDBOX` defaults ON, and warns if turned off with `BUILD_WEB_HOST=ON`
 
-  - [ ] Path sandbox for `/api/save`, `/api/load`, and the WebSocket `load` command
+  - [ ] Path sandbox for the WebSocket `load` command
 
     - Blocks network exposure regardless of auth; tracked as P3 above
 
   - [ ] Multiple client support (currently single WebSocket connection)
 
-    - `WebHostData.ws_conn` is one pointer; a second client overwrites it
+    - `WebHostData.ws` is one pointer; only the latest client gets updates
 
     - See "Support multiple editor sessions in one process" under Low Priority
 

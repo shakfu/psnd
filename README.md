@@ -105,6 +105,13 @@ vcpkg install winflexbison
 
 ## Building
 
+There are two recommended builds:
+
+- **Packaged release**: FluidSynth, Csound, the web UI and all five languages. This is the `psnd-<version>-<target>` archive on the releases page. `python3 scripts/build_release.py` builds and tests it, then writes it to `dist/`. `make full` builds the same features without packaging.
+- **Development**: `make` builds a subset, with TinySoundFont and all five languages. It compiles faster.
+
+Neither includes the optional features under "CMake options" below, the plugin host, or the experimental webview.
+
 Build presets select the synthesizer backend and optional features:
 
 | Target | Alias | Description |
@@ -115,7 +122,7 @@ Build presets select the synthesizer backend and optional features:
 | `make psnd-fluid-csound` | | FluidSynth + Csound |
 | `make psnd-tsf-web` | `make web` | TinySoundFont + Web UI |
 | `make psnd-fluid-web` | | FluidSynth + Web UI |
-| `make psnd-fluid-csound-web` | `make full` | Everything |
+| `make psnd-fluid-csound-web` | `make full` | FluidSynth + Csound + Web UI (packaged release) |
 | `make psnd-minihost` | `make minihost` | TinySoundFont + audio plugin host |
 | `make psnd-minihost-csound` | | TinySoundFont + plugin host + Csound |
 
@@ -157,7 +164,6 @@ cmake -B build -DBUILD_WEB_HOST=ON       # Enable web server mode
 cmake -B build -DBUILD_WEBVIEW_HOST=ON   # Enable native webview mode
 cmake -B build -DBUILD_OSC=ON            # Enable OSC (Open Sound Control) support
 cmake -B build -DBUILD_PLUGIN_SQLITE=ON  # Enable SQLite FTS5 search index
-cmake -B build -DLOKI_EMBED_XTERM=ON     # Embed xterm.js in binary (no CDN)
 ```
 
 ## Usage
@@ -422,13 +428,18 @@ Run psnd as a web server and access the editor through a browser using xterm.js 
 ```bash
 psnd --web                           # Start web server on port 8080
 psnd --web --web-port 3000           # Use custom port
-psnd --web --web-host 0.0.0.0        # Expose to the network (opt-in)
 psnd --web --web-open                # Also open the URL in the default browser
 psnd --web song.alda                 # Open file in web editor
 psnd --web -sf gm.sf2 song.joy       # Web editor with soundfont
 ```
 
-Open the URL printed at startup, or pass `--web-open` to have psnd hand it to the default browser. It carries a random per-session token that the WebSocket and `/api` endpoints require, so `http://localhost:8080` without it loads the page but cannot connect. The server binds `127.0.0.1` unless `--web-host` says otherwise.
+Open the URL printed at startup, or pass `--web-open` to have psnd hand it to the default browser. It carries a random per-session token that the connection to the editor requires, so `http://localhost:8080` without it loads the page but does not connect. The token may stay in the browser history; it is useless after psnd exits. The server accepts connections only from the machine it runs on.
+
+From another machine, use an SSH tunnel. The two port numbers must match:
+
+```bash
+ssh -L 8080:127.0.0.1:8080 studio-host   # then open the printed URL locally
+```
 
 **Features:**
 
@@ -436,15 +447,11 @@ Open the URL printed at startup, or pass `--web-open` to have psnd hand it to th
 
 - Mouse click-to-position support
 
-- Language switching with `:alda`, `:joy`, `:langs` commands
-
-- First-line directives (`#alda`, `#joy`) for automatic language detection
-
 - All editor keybindings work as in terminal mode
 
 **Build requirement:** Web mode requires building with `-DBUILD_WEB_HOST=ON`.
 
-**Embedded mode:** Build with `-DLOKI_EMBED_XTERM=ON` to embed xterm.js in the binary, eliminating CDN dependency for offline use.
+**Offline use:** xterm.js is embedded in the binary, so no CDN is needed.
 
 ### Native Webview Mode
 
@@ -1379,7 +1386,7 @@ psnd optionally supports [Csound](https://csound.com/) as an advanced synthesis 
 ### Building with Csound
 
 ```bash
-make csound       # Build with Csound backend (~4.4MB binary)
+make csound       # Build with Csound backend (~12.8MB binary)
 ```
 
 ### Quick Start
@@ -1624,8 +1631,6 @@ The `.psnd/scales/` directory includes example scales:
 
 - Mouse click-to-position support in web mode
 
-- Language switching commands in web REPL
-
 **Planned:**
 
 - Multi-client support for web mode (currently single connection)
@@ -1651,7 +1656,7 @@ source/
     lang_dispatch.c # Language registry (commands, extensions, entry points)
     loki/           # Editor components (core, modal, syntax, lua, hosts)
       host.c           # Host abstraction + terminal host
-      host_web.c       # Web server host (mongoose + xterm.js)
+      host_web.c       # Web server host (spore + xterm.js)
       host_webview.cpp # Native webview host (WebKit/WebKitGTK)
     tracker/        # MIDI tracker/step sequencer
       tracker_model.c    # Data structures (song, pattern, track, cell)
@@ -1673,8 +1678,7 @@ source/
     <name>/tests/   # Per-language tests, auto-discovered by CMake
   plugins/          # Optional plugins (sqlite FTS5 full-text search)
   testing/          # Test framework and leak checker
-  thirdparty/       # External dependencies (lua, libremidi, TinySoundFont, mongoose, xterm.js)
-  web/              # Browser UI assets
+  thirdparty/       # External dependencies (lua, libremidi, TinySoundFont, spore, xterm.js)
 scripts/
   cmake/            # psnd_platform.cmake, psnd_languages.cmake
   new_lang.py       # Language scaffolding generator
@@ -1714,7 +1718,7 @@ See the `docs` folder for full technical documentation.
 
 - [miniaudio](https://github.com/mackron/miniaudio) - Audio playback and capture library written in C, in a single source file
 
-- [mongoose](https://github.com/cesanta/mongoose) - Embedded web server/networking library (optional, for web mode)
+- [spore](https://github.com/shakfu/spore) - Local-only HTTP/WebSocket server library (optional, for web mode)
 
 - [xterm.js](https://xtermjs.org/) - Terminal emulator for the browser (optional, for web mode)
 

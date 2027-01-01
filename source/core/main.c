@@ -235,8 +235,7 @@ int main(int argc, char **argv) {
 #ifdef LOKI_WEB_HOST
         if (want_web) {
             int port = args.web_port > 0 ? args.web_port : 8080;
-            return editor_host_web_run(args.web_host, port, args.web_root,
-                                       args.web_open, &config);
+            return editor_host_web_run(port, args.web_open, &config);
         }
 #endif
 #ifdef LOKI_WEBVIEW_HOST

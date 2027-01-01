@@ -28,6 +28,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ### Changed
 
+- **The web host uses [spore](https://github.com/shakfu/spore) instead of mongoose**: mongoose is GPL-2.0-only or commercial, which conflicts with psnd's GPL-3.0. spore is MIT. Requests with a foreign `Host` or `Origin` header are now refused, which also stops DNS rebinding.
+
+- **The startup URL of `--web` has `#token=` instead of `?token=`**: a browser does not send the part after `#`, so the token is not in the page request. Only `/ws` requires it, still as `?token=`. Opened without it, the page says so instead of retrying. xterm.js is now part of the page.
+
+- **The default release archive has all release features**: `psnd-<version>-<target>` is now the FluidSynth + Csound + web build. The TinySoundFont build it used to hold is now `psnd-<version>-<target>-tsf`, and `-fluid-csound-web` is gone. `scripts/build_release.py` builds the full variant by default and resets cached options, so a reused build directory cannot change what is packaged.
+
 - **`MHS_EMBED_MODE=PKG` and `SRC` are disabled**: they make `psnd` ~11MB larger than the `_ZSTD` modes and start no faster. `-DMHS_ALLOW_UNCOMPRESSED=ON` re-enables them.
 
 - **Vendored MicroHs 0.16.5.0 -> 0.18.8.0**: a cold `psnd mhs -r` drops from 5.5s to 2.3s, and the `psnd` binary grows from 8.3MB to 9.3MB. `Int` arithmetic wraps on overflow again instead of raising. MIDI imports are now marked `unsafe`, because 0.18 can run unmarked ones on other OS threads and `midi_ffi.c` has no locks. In an existing checkout, delete `source/thirdparty/MicroHs/bin/` before building, or the old compiler stays in use. New tests cover the REPL and `-o` executables. See `docs/dev/updating-microhs.md`.
@@ -49,6 +55,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 - **`:e newfile` opens an empty buffer bound to the name** instead of failing.
 
 - **`EVENT_RESIZE.rows` is the text area for every host**: the terminal host now subtracts `STATUS_ROWS` itself, matching the web and webview hosts, which already sent text rows. The session previously gave terminal frontends two rows too many.
+
+### Removed
+
+- **`--web-host`**: spore accepts only clients on the same machine. Use `ssh -L 8080:127.0.0.1:8080 HOST` from another one. The `X-Psnd-Token` header is gone too; pass `?token=` to `/ws`.
+
+- **`--web-root`, `source/web/` and the `/api/*` routes**: `--web-root` existed to serve the CodeMirror UI in `source/web/`, the only caller of `/api/{run,repl,save,load}`. That UI never sent the session token, so its scripts and requests got 403. The embedded xterm.js UI never used them. Scripts that called `/api/*` with a token have no replacement.
 
 ### Added
 
@@ -79,6 +91,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 - **One MHS program could break another in the same directory**: a cached module's instances stayed visible, so a second program defining the same instance failed with `Duplicate instance`. Cached modules the program does not use are now dropped.
 
 - **`midiInit` and `midiCleanup` broke `psnd mhs -o`**: `Midi.hs` imported C names that `midi_ffi.h` does not declare, so the generated C did not compile.
+
+- **`psnd mhs -o` did not link on Linux**: the MIDI libraries come before the program on the linker command line, and GNU `ld` skipped them. They are now linked whole.
+
+- **psnd builds with Visual Studio 2026**: MSVC 14.52 rejected `system_error2.hpp` in the vendored libremidi. This is [upstream's fix](https://github.com/celtera/libremidi/commit/1f62921ad06ea7cde180d3dd392d24e6b3e07627).
 
 - **Random functions failed in interpreted MHS programs**: `midiRandom`, `midiRandomRange` and `midiSeedRandom` had no entry in psnd's FFI table, and stopped with `FFI unknown`. A new test compares the table with the imports in `Midi.hs`.
 

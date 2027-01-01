@@ -88,3 +88,18 @@ add_test(
 # cold path, which the 120s default the CI workflows pass would not.
 set_tests_properties(cli_main_dispatch_tests PROPERTIES LABELS "integration" TIMEOUT 300
     ENVIRONMENT "XDG_CACHE_HOME=${CMAKE_BINARY_DIR}/test-cache")
+
+# ============================================================================
+# Web host: token and origin checks, page, WebSocket session
+# ============================================================================
+
+if(BUILD_WEB_HOST)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(
+        NAME cli_web_host_tests
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/web_host_test.py
+            $<TARGET_FILE:psnd_bin>
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+    )
+    set_tests_properties(cli_web_host_tests PROPERTIES LABELS "integration" TIMEOUT 60)
+endif()
